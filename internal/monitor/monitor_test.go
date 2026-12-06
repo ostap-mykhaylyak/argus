@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -229,5 +230,31 @@ func TestConsoleCertificates(t *testing.T) {
 	}
 	if st := m.poll(context.Background(), newClient(h, stranger, func(string) {}), h); st.Reachable || !strings.Contains(st.Err, "not authorised") {
 		t.Fatalf("unlisted console: %+v", st)
+	}
+}
+
+// A probe host goes through the same loop, tracker and snapshot as an agent.
+func TestProbeHost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("hello")) }))
+	defer srv.Close()
+	changed := make(chan struct{}, 10)
+	m := New(DefaultSettings(), Callbacks{Changed: func() { changed <- struct{}{} }})
+	defer m.Stop()
+	m.SetHosts([]Host{{ID: "p", Name: "site", Kind: KindProbe, Target: srv.URL, Expect: "hello"}})
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case <-changed:
+			s := m.Snapshot()
+			if len(s) != 1 || !s[0].Polled {
+				continue
+			}
+			if !s[0].Reachable || s[0].Report == nil || len(s[0].Report.Checks) != 3 {
+				t.Fatalf("probe status: %+v", s[0])
+			}
+			return
+		case <-deadline:
+			t.Fatal("no probe result")
+		}
 	}
 }

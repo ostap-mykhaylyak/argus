@@ -7,6 +7,8 @@ Nagios-style monitoring in Go, in two pieces:
 - **argus** is the Windows console: a native Win32 window (GDI/GDI+, no
   WebView, no cgo) that stays on top of every other window unless it is
   minimized, and raises Windows toast notifications when a state changes.
+  It also checks websites and services by itself, with no agent: page status,
+  response time, expected text, certificate expiry, TCP ports and ping.
 
 ## Download
 
@@ -81,7 +83,7 @@ status information. Rows waiting for confirmation are drawn dimmer.
 - Click a column header to sort by it, again to reverse, a third time to go
   back to the default order (worst first).
 - Double-click a row to recheck that host; right-click it to recheck, edit,
-  pause or remove the host. **+ Add host** and **Recheck all** (F5) are in
+  pause or remove the host. **+ Add** and **Recheck all** (F5) are in
   the toolbar.
 
 - Always on top: the window is topmost and re-asserts it every 1.5 s while it
@@ -99,6 +101,38 @@ status information. Rows waiting for confirmation are drawn dimmer.
   Windows keeps the toasts in the notification center without showing them.
 - Settings are in `%APPDATA%\argus\config.json` (`ARGUS_HOME` overrides the
   folder); tokens are encrypted with DPAPI for the current Windows user.
+
+## Websites and services (no agent)
+
+**+ Add** → **Website or service** checks something from the console itself,
+with nothing installed on the server. What to check decides the checks:
+
+| You write | Checks |
+|---|---|
+| `https://shop.example.com/` | **HTTP** status (4xx/5xx is CRITICAL, up to 5 redirects followed), **Response time** (time to the first byte, with the connect time), **Certificate** (trusted for the name, days to expiry, issuer, TLS version) and, if given, **Content**: text the page must contain |
+| `http://intranet.local:8080/health` | the same, without the certificate |
+| `mail.example.com:25` | **Port 25**: open, and how long the connection took |
+| `tls://mail.example.com:465` | the port, then the **Certificate** of any TLS service (SMTPS, IMAPS, LDAPS…) |
+| `example.com` or `192.0.2.7` | **Ping**: 4 echoes, average and worst round trip, loss (IPv4; no administrator rights needed) |
+
+A name that does not resolve, a refused or silent port, a page that does not
+answer or a host that does not reply to ping is DOWN, like an agent that
+cannot be reached. Every check goes through the same soft/hard confirmation
+and notifications as the agent's checks. An untrusted or expired certificate
+is reported by the Certificate check while the page itself is still checked.
+
+Thresholds are in `config.json` under `probe_thresholds` (defaults shown):
+
+```json
+"probe_thresholds": {
+  "slow_warn_ms": 1500, "slow_crit_ms": 5000,
+  "cert_warn_days": 21, "cert_crit_days": 7,
+  "ping_warn_ms": 150, "ping_crit_ms": 500
+}
+```
+
+The checks run from the PC where the console runs: they see a service as the
+internet (or your LAN) sees it from there.
 
 ## Security
 

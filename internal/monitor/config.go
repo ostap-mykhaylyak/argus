@@ -15,17 +15,26 @@ import (
 	"strconv"
 	"strings"
 
+	"argus/internal/probe"
 	"argus/internal/proto"
 )
 
-// Host is one monitored server.
+// Host is one monitored entry: a server running argus-agent, or (Kind
+// "probe") a service the console checks itself, with no agent.
 type Host struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Address string `json:"address"` // host:port
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Kind is empty for an agent and KindProbe for an agentless check.
+	Kind string `json:"kind,omitempty"`
+	// Target is what a probe checks: a URL, host:port, tls://host:port or a
+	// host to ping (see probe.Parse).
+	Target string `json:"target,omitempty"`
+	// Expect is text a probed web page must contain.
+	Expect  string `json:"expect,omitempty"`
+	Address string `json:"address,omitempty"` // agent host:port
 	// Token is kept sealed on disk (DPAPI on Windows); see SealedToken.
 	Token       string `json:"-"`
-	SealedToken string `json:"token"`
+	SealedToken string `json:"token,omitempty"`
 	// Fingerprint pins the agent's certificate (SHA-256 hex). Empty means
 	// trust on first use: the first certificate seen is pinned.
 	Fingerprint string `json:"fingerprint,omitempty"`
@@ -46,9 +55,25 @@ type Settings struct {
 	Attempts int  `json:"attempts"`
 	Muted    bool `json:"muted,omitempty"`
 	// ShowAll lists every check instead of the problems only.
-	ShowAll bool   `json:"show_all,omitempty"`
-	Window  *Rect  `json:"window,omitempty"`
-	Hosts   []Host `json:"hosts"`
+	ShowAll bool  `json:"show_all,omitempty"`
+	Window  *Rect `json:"window,omitempty"`
+	// Probe holds the thresholds of agentless checks.
+	Probe probe.Thresholds `json:"probe_thresholds"`
+	Hosts []Host           `json:"hosts"`
+}
+
+// KindProbe marks an agentless check.
+const KindProbe = "probe"
+
+// IsProbe reports whether the console checks this entry itself.
+func (h Host) IsProbe() bool { return h.Kind == KindProbe }
+
+// Where is the address or target, for messages.
+func (h Host) Where() string {
+	if h.IsProbe() {
+		return h.Target
+	}
+	return h.Address
 }
 
 // DefaultSettings is used when no file exists.
@@ -67,6 +92,7 @@ func (s *Settings) normalize() {
 	if s.Attempts < 1 || s.Attempts > 10 {
 		s.Attempts = d.Attempts
 	}
+	s.Probe.Normalize()
 }
 
 // Dir is where the console keeps its files: ARGUS_HOME, else %APPDATA%\argus.

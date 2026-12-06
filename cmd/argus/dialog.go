@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"argus/internal/monitor"
+	"argus/internal/probe"
 )
 
 const (
@@ -22,6 +23,10 @@ const (
 	idToken       = 13
 	idFingerprint = 14
 	idCopyKey     = 15
+	idModeAgent   = 16
+	idModeProbe   = 17
+	idTarget      = 18
+	idExpect      = 19
 )
 
 type field struct {
@@ -37,6 +42,10 @@ type hostDialog struct {
 	app     *app
 	hwnd    uintptr
 	editing *monitor.Host
+	// mode is "" for a server with the agent, monitor.KindProbe for a
+	// website or service the console checks itself.
+	mode    string
+	tabs    bool // the mode switch is shown when adding, not when editing
 	fields  []*field
 	focused int
 	errText string
@@ -47,27 +56,43 @@ type hostDialog struct {
 }
 
 var (
-	curDialog         *hostDialog
-	dialogClassDone   bool
-	dialogProcPointer = windows.NewCallback(dialogProc)
+	curDialog       *hostDialog
+	dialogClassDone bool
+	// dialogProcPointer is set on first use: a package-level initializer
+	// would form a cycle (the procedure reopens the dialog).
+	dialogProcPointer uintptr
 )
 
 func (d *hostDialog) s(v float64) int32 { return d.app.s(v) }
 
-func newHostDialog(a *app, h *monitor.Host) (*hostDialog, error) {
-	d := &hostDialog{app: a, editing: h}
-	fpHint := "Leave empty to trust the certificate the agent shows on first contact."
-	if h != nil && h.Fingerprint != "" {
-		fpHint = "Pinned. Clear it only if the agent was reinstalled on purpose."
+// newHostDialog opens the add or edit dialog. mode picks the kind when
+// adding; when editing, the host's own kind is used.
+func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
+	d := &hostDialog{app: a, editing: h, mode: mode, tabs: h == nil}
+	if h != nil {
+		d.mode = h.Kind
 	}
-	d.fields = []*field{
-		{id: idName, label: "Name", hint: "Shown in the list and in notifications."},
-		{id: idAddress, label: "Address", hint: "Host name or IP; port 7979 if not given."},
-		{id: idToken, label: "Token", password: true, hint: "From /etc/argus/agent.yaml on the server."},
-		{id: idFingerprint, label: "Certificate fingerprint (optional)", hint: fpHint},
+	if d.mode == monitor.KindProbe {
+		d.fields = []*field{
+			{id: idName, label: "Name", hint: "Shown in the list and in notifications."},
+			{id: idTarget, label: "What to check", hint: "https://site.com · host:25 · tls://host:465 · host (ping)"},
+			{id: idExpect, label: "Text the page must contain (optional)", hint: "Web pages only: the check is critical when the text is missing."},
+		}
+	} else {
+		fpHint := "Leave empty to trust the certificate the agent shows on first contact."
+		if h != nil && h.Fingerprint != "" {
+			fpHint = "Pinned. Clear it only if the agent was reinstalled on purpose."
+		}
+		d.fields = []*field{
+			{id: idName, label: "Name", hint: "Shown in the list and in notifications."},
+			{id: idAddress, label: "Address", hint: "Host name or IP; port 7979 if not given."},
+			{id: idToken, label: "Token", password: true, hint: "From /etc/argus/agent.yaml on the server."},
+			{id: idFingerprint, label: "Certificate fingerprint (optional)", hint: fpHint},
+		}
 	}
 
 	if !dialogClassDone {
+		dialogProcPointer = windows.NewCallback(dialogProc)
 		cursor, _, _ := pLoadCursorW.Call(0, idcArrow)
 		wc := wndClassEx{
 			WndProc:   dialogProcPointer,
@@ -103,9 +128,9 @@ func newHostDialog(a *app, h *monitor.Host) (*hostDialog, error) {
 	x = max(wa.Left, min(x, wa.Right-wr.w()))
 	y = max(wa.Top, min(y, wa.Bottom-wr.h()))
 
-	title := "Add host"
+	title := "Add"
 	if h != nil {
-		title = "Edit host"
+		title = "Edit"
 	}
 	curDialog = d
 	hwnd, _, err := pCreateWindowExW.Call(exStyle, ptr(utf16p(dialogClass)), ptr(utf16p(title)), style,
@@ -134,16 +159,30 @@ func newHostDialog(a *app, h *monitor.Host) (*hostDialog, error) {
 		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p(label)), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
 			uintptr(right-d.s(96)), uintptr(btnY), uintptr(d.s(96)), uintptr(d.s(36)), hwnd, uintptr(id), moduleHandle(), 0)
 	}
-	pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p("Copy console key")), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
-		uintptr(d.s(24)), uintptr(btnY), uintptr(d.s(150)), uintptr(d.s(36)), hwnd, idCopyKey, moduleHandle(), 0)
+	if d.mode != monitor.KindProbe {
+		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p("Copy console key")), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
+			uintptr(d.s(24)), uintptr(btnY), uintptr(d.s(150)), uintptr(d.s(36)), hwnd, idCopyKey, moduleHandle(), 0)
+	}
+	if d.tabs {
+		half := (cw - 2*d.s(24)) / 2
+		for i, t := range []struct {
+			id    int
+			label string
+		}{{idModeAgent, "Server with agent"}, {idModeProbe, "Website or service"}} {
+			pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p(t.label)), wsChild|wsVisible|bsOwnerDraw,
+				uintptr(d.s(24)+int32(i)*half), uintptr(d.s(76)), uintptr(half), uintptr(d.s(34)), hwnd, uintptr(t.id), moduleHandle(), 0)
+		}
+	}
 	mk(idOK, "Save", cw-d.s(24))
 	mk(idCancel, "Cancel", cw-d.s(24)-d.s(96)-d.s(10))
 
 	if h != nil {
-		setWindowText(d.fields[0].hwnd, h.Name)
-		setWindowText(d.fields[1].hwnd, h.Address)
-		setWindowText(d.fields[2].hwnd, h.Token)
-		setWindowText(d.fields[3].hwnd, h.Fingerprint)
+		d.set(idName, h.Name)
+		d.set(idAddress, h.Address)
+		d.set(idToken, h.Token)
+		d.set(idFingerprint, h.Fingerprint)
+		d.set(idTarget, h.Target)
+		d.set(idExpect, h.Expect)
 	}
 	pEnableWindow.Call(a.hwnd, 0)
 	pShowWindow.Call(hwnd, swShow)
@@ -151,10 +190,21 @@ func newHostDialog(a *app, h *monitor.Host) (*hostDialog, error) {
 	return d, nil
 }
 
+func (d *hostDialog) set(id int, v string) {
+	for _, fl := range d.fields {
+		if fl.id == id {
+			setWindowText(fl.hwnd, v)
+		}
+	}
+}
+
 // layout places the fields and returns the client height.
 func (d *hostDialog) layout() int32 {
 	pad := d.s(24)
 	y := d.s(78)
+	if d.tabs {
+		y += d.s(50)
+	}
 	for _, fl := range d.fields {
 		y += d.s(20) // label
 		fl.box = rect{pad, y, d.s(440) - pad, y + d.s(36)}
@@ -167,13 +217,35 @@ func (d *hostDialog) close(result *monitor.Host) {
 	if curDialog != d {
 		return
 	}
+	d.destroy()
+	d.app.dialogDone(result)
+}
+
+func (d *hostDialog) destroy() {
 	curDialog = nil
 	pDestroyWindow.Call(d.hwnd)
 	d.buf.release()
 	for _, h := range []uintptr{d.titleFont, d.labelFont, d.editFont, d.hintFont, d.fieldBrush} {
 		deleteObject(h)
 	}
-	d.app.dialogDone(result)
+}
+
+// switchMode reopens the add dialog for the other kind, keeping the name.
+func (d *hostDialog) switchMode(mode string) {
+	if mode == d.mode || curDialog != d {
+		return
+	}
+	name := d.value(idName)
+	d.destroy()
+	nd, err := newHostDialog(d.app, nil, mode)
+	if err != nil {
+		d.app.dialogDone(nil)
+		messageBox(d.app.hwnd, err.Error(), "Argus", mbIconWarning|mbTopmost)
+		return
+	}
+	nd.set(idName, name)
+	d.app.dialog = nd
+	pSetFocus.Call(nd.fields[1].hwnd)
 }
 
 func (d *hostDialog) value(id int) string {
@@ -204,6 +276,9 @@ func (d *hostDialog) save() {
 }
 
 func (d *hostDialog) validate() (*monitor.Host, int, error) {
+	if d.mode == monitor.KindProbe {
+		return d.validateProbe()
+	}
 	addr, err := monitor.NormalizeAddress(d.value(idAddress))
 	if err != nil {
 		return nil, idAddress, err
@@ -229,8 +304,37 @@ func (d *hostDialog) validate() (*monitor.Host, int, error) {
 		h.Paused = d.editing.Paused
 	}
 	for _, o := range d.app.settings.Hosts {
-		if o.ID != h.ID && strings.EqualFold(o.Address, h.Address) {
+		if o.ID != h.ID && !o.IsProbe() && strings.EqualFold(o.Address, h.Address) {
 			return nil, idAddress, fmt.Errorf("%s is already monitored as %q", addr, o.Name)
+		}
+	}
+	return &h, 0, nil
+}
+
+func (d *hostDialog) validateProbe() (*monitor.Host, int, error) {
+	t, err := probe.Parse(d.value(idTarget))
+	if err != nil {
+		return nil, idTarget, err
+	}
+	expect := d.value(idExpect)
+	if expect != "" && t.Kind != probe.HTTP {
+		return nil, idExpect, errors.New("text to find works with web pages (http:// or https://) only")
+	}
+	name := d.value(idName)
+	if name == "" {
+		name = t.Host
+		if t.Kind == probe.HTTP && t.URL.Path != "/" {
+			name += t.URL.Path
+		}
+	}
+	h := monitor.Host{ID: monitor.NewID(), Name: name, Kind: monitor.KindProbe, Target: t.String(), Expect: expect}
+	if d.editing != nil {
+		h.ID = d.editing.ID
+		h.Paused = d.editing.Paused
+	}
+	for _, o := range d.app.settings.Hosts {
+		if o.ID != h.ID && o.IsProbe() && o.Target == h.Target && o.Expect == h.Expect {
+			return nil, idTarget, fmt.Errorf("%s is already checked as %q", h.Target, o.Name)
 		}
 	}
 	return &h, 0, nil
@@ -247,11 +351,16 @@ func (d *hostDialog) paint() {
 	c.fillRect(cr, colBg)
 
 	pad := d.s(24)
-	title := "Add host"
-	sub := "Use the values argus-agent --init printed on the server."
+	title, sub := "Add a server", "Use the values argus-agent --init printed on the server."
+	if d.mode == monitor.KindProbe {
+		title, sub = "Add a website or service", "Checked by this console: nothing to install on the server."
+	}
 	if d.editing != nil {
 		title = "Edit " + d.editing.Name
 		sub = "Changing address, token or fingerprint restarts its checks."
+		if d.mode == monitor.KindProbe {
+			sub = "Checked by this console: nothing to install on the server."
+		}
 	}
 	c.text(title, rect{pad, d.s(18), cr.Right - pad, d.s(46)}, d.titleFont, colText, dtSingleLine|dtVCenter|dtEndEllipsis)
 	c.text(sub, rect{pad, d.s(46), cr.Right - pad, d.s(66)}, d.hintFont, colTextDim, dtSingleLine|dtVCenter|dtEndEllipsis)
@@ -279,6 +388,10 @@ func (d *hostDialog) drawButton(di *drawItemStruct) {
 	defer c.close()
 	r := di.RcItem
 	c.fillRect(r, colBg)
+	if di.CtlID == idModeAgent || di.CtlID == idModeProbe {
+		d.drawTab(c, di)
+		return
+	}
 	primary := di.CtlID == idOK
 	pressed := di.ItemState&odsSelected != 0
 	bg, fg := colCard, colText
@@ -294,6 +407,29 @@ func (d *hostDialog) drawButton(di *drawItemStruct) {
 	}
 	if di.ItemState&odsFocus != 0 {
 		c.strokeRound(rect{r.Left + 2, r.Top + 2, r.Right - 2, r.Bottom - 2}, d.s(7), fg.alpha(0x70), 1)
+	}
+	c.text(windowText(di.HwndItem), r, d.labelFont, fg, dtCenter|dtSingleLine|dtVCenter)
+}
+
+// drawTab draws one half of the mode switch, a segmented control.
+func (d *hostDialog) drawTab(c *canvas, di *drawItemStruct) {
+	r := di.RcItem
+	selected := (di.CtlID == idModeProbe) == (d.mode == monitor.KindProbe)
+	// The two buttons form one rounded track; each draws its half.
+	track := r
+	if di.CtlID == idModeAgent {
+		track.Right += r.w()
+	} else {
+		track.Left -= r.w()
+	}
+	c.fillRect(r, colBg)
+	c.fillRound(track, d.s(9), colCard)
+	c.strokeRound(track, d.s(9), colBorder, 1)
+	fg := colTextDim
+	if selected {
+		pill := rect{r.Left + d.s(3), r.Top + d.s(3), r.Right - d.s(3), r.Bottom - d.s(3)}
+		c.fillRound(pill, d.s(7), colAccent)
+		fg = rgb(0xFFFFFF)
 	}
 	c.text(windowText(di.HwndItem), r, d.labelFont, fg, dtCenter|dtSingleLine|dtVCenter)
 }
@@ -326,6 +462,10 @@ func dialogProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			d.close(nil)
 		case id == idCopyKey && code == bnClicked:
 			d.app.copyConsoleKey()
+		case id == idModeAgent && code == bnClicked:
+			d.switchMode("")
+		case id == idModeProbe && code == bnClicked:
+			d.switchMode(monitor.KindProbe)
 		case code == enSetFocus:
 			d.focused = id
 			invalidate(hwnd)

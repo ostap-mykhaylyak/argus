@@ -447,7 +447,7 @@ func (a *app) cardMenu(id string) {
 
 func (a *app) backgroundMenu() {
 	cmd := a.popup([]menuItem{
-		{id: cmdAdd, label: "Add host…"},
+		{id: cmdAdd, label: "Add…"},
 		{id: cmdCheckAll, label: "Check all now", grayed: len(a.settings.Hosts) == 0},
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
@@ -511,7 +511,7 @@ func (a *app) openDialog(h *monitor.Host) {
 	if isIconic(a.hwnd) || !isVisible(a.hwnd) {
 		a.show()
 	}
-	d, err := newHostDialog(a, h)
+	d, err := newHostDialog(a, h, "")
 	if err != nil {
 		messageBox(a.hwnd, err.Error(), "Argus", mbIconWarning|mbTopmost)
 		return

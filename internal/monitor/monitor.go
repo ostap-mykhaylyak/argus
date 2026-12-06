@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"argus/internal/probe"
 	"argus/internal/proto"
 )
 
@@ -94,7 +95,8 @@ func (m *Monitor) SetHosts(hosts []Host) {
 		if r, ok := m.runs[h.ID]; ok {
 			old := r.status.Host
 			samePin := old.Fingerprint == h.Fingerprint || (old.Fingerprint == "" && h.Fingerprint == r.pinned)
-			if old.Address == h.Address && old.Token == h.Token && samePin && old.Paused == h.Paused {
+			sameProbe := old.Kind == h.Kind && old.Target == h.Target && old.Expect == h.Expect
+			if old.Address == h.Address && old.Token == h.Token && samePin && sameProbe && old.Paused == h.Paused {
 				r.status.Host = h // name only
 				continue
 			}
@@ -181,15 +183,11 @@ func (m *Monitor) changed() {
 }
 
 func (m *Monitor) loop(ctx context.Context, r *hostRun, h Host) {
-	client := newClient(h, m.Identity, func(fp string) {
-		m.mu.Lock()
-		r.pinned = fp
-		m.mu.Unlock()
-		if m.cb.Pinned != nil {
-			m.cb.Pinned(h.ID, fp)
-		}
-	})
-	defer client.CloseIdleConnections()
+	var client *http.Client
+	if !h.IsProbe() {
+		client = m.agentClient(r, h)
+		defer client.CloseIdleConnections()
+	}
 	for {
 		st := m.poll(ctx, client, h)
 		if ctx.Err() != nil {
@@ -226,12 +224,29 @@ func (m *Monitor) loop(ctx context.Context, r *hostRun, h Host) {
 	}
 }
 
+func (m *Monitor) agentClient(r *hostRun, h Host) *http.Client {
+	return newClient(h, m.Identity, func(fp string) {
+		m.mu.Lock()
+		r.pinned = fp
+		m.mu.Unlock()
+		if m.cb.Pinned != nil {
+			m.cb.Pinned(h.ID, fp)
+		}
+	})
+}
+
 func (m *Monitor) poll(ctx context.Context, c *http.Client, h Host) Status {
 	st := Status{Host: h, Polled: true, LastCheck: time.Now()}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	rep, err := fetch(ctx, c, h)
+	var rep *proto.Report
+	var err error
+	if h.IsProbe() {
+		rep, err = m.runProbe(ctx, h)
+	} else {
+		rep, err = fetch(ctx, c, h)
+	}
 	st.Latency = time.Since(start)
 	if err != nil {
 		st.Err = err.Error()
@@ -242,6 +257,17 @@ func (m *Monitor) poll(ctx context.Context, c *http.Client, h Host) Status {
 	st.Report = rep
 	st.State = rep.Worst()
 	return st
+}
+
+func (m *Monitor) runProbe(ctx context.Context, h Host) (*proto.Report, error) {
+	t, err := probe.Parse(h.Target)
+	if err != nil {
+		return nil, fmt.Errorf("target: %w", err)
+	}
+	m.mu.Lock()
+	th := m.settings.Probe
+	m.mu.Unlock()
+	return probe.Run(ctx, t, h.Expect, th)
 }
 
 // errPinMismatch is returned when the agent's certificate is not the pinned one.

@@ -138,7 +138,7 @@ func (a *app) buildRows() []row {
 		case !st.Polled:
 			if all {
 				r := base
-				r.kind, r.key, r.info = rowPending, monitor.HostKey, "Connecting to "+h.Address+"…"
+				r.kind, r.key, r.info = rowPending, monitor.HostKey, "Connecting to "+h.Where()+"…"
 				rows = append(rows, r)
 			}
 			continue
@@ -418,7 +418,7 @@ func (a *app) paintToolbar(c *canvas, cr rect) {
 		a.hits = append(a.hits, hit{r: r, kind: kind})
 		right = r.Left - a.s(8)
 	}
-	btn("+ Add host", hitAdd, true)
+	btn("+ Add", hitAdd, true)
 	btn("Recheck all", hitRecheck, false)
 	var last time.Time
 	for _, st := range a.statuses {
@@ -539,7 +539,7 @@ func (a *app) quietMessage() (string, color) {
 	n := len(a.statuses)
 	switch {
 	case n == 0:
-		return "No hosts yet: click + Add host", colAccent
+		return "Nothing monitored yet: click + Add", colAccent
 	case a.settings.ShowAll:
 		return "Waiting for the first results", colTextDim
 	}
