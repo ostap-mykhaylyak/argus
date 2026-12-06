@@ -122,6 +122,7 @@ func (a *app) focusHost(id string) {
 	if id == "" {
 		return
 	}
+	a.history = false // a notification points at a check, not an incident
 	a.refresh()
 	find := func() int {
 		for i, r := range a.buildRows() {

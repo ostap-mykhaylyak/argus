@@ -17,6 +17,12 @@ import (
 	"argus/internal/monitor"
 )
 
+// instance names the single-instance lock. Test builds set another one
+// (-ldflags "-X main.instance=argus-dev") to run beside an installed console.
+var instance = defaultInstance
+
+const defaultInstance = "argus-console"
+
 func init() {
 	// Win32 windows belong to the thread that created them.
 	runtime.LockOSThread()
@@ -29,7 +35,7 @@ func main() {
 	hostID, fromLink := hostFromURL(*open)
 
 	// One console per user: a second start brings the first one forward.
-	mutexName := utf16p(`Local\argus-console`)
+	mutexName := utf16p(`Local\` + instance)
 	_, _, err := pCreateMutexW.Call(0, 0, ptr(mutexName))
 	if err == windows.Errno(errorAlreadyExists) {
 		if h, _, _ := pFindWindowW.Call(ptr(utf16p(mainClass)), 0); h != 0 {
@@ -66,8 +72,11 @@ func main() {
 	}
 	a.mon.SetHosts(a.settings.Hosts)
 	a.refresh()
-	if err := registerProtocol(); err != nil {
-		logf("registering argus:// links: %v", err)
+	// A side build (tests) leaves the argus:// links to the real console.
+	if instance == defaultInstance {
+		if err := registerProtocol(); err != nil {
+			logf("registering argus:// links: %v", err)
+		}
 	}
 	if fromLink {
 		a.focusHost(hostID)

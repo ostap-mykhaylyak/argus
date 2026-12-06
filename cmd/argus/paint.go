@@ -38,6 +38,9 @@ type row struct {
 	attempt     string
 	soft        bool // change not confirmed yet
 	stale       bool // from the last report of a host now unreachable
+	// History rows: an incident from start to end (zero while open).
+	incident   bool
+	start, end time.Time
 }
 
 func (r row) key2() string { return r.hostID + "\x00" + r.key }
@@ -72,6 +75,14 @@ type column struct {
 	cmp   func(a, b row) int
 }
 
+// cols are the columns of the current view.
+func (a *app) cols() []column {
+	if a.history {
+		return historyColumns
+	}
+	return columns
+}
+
 var columns = []column{
 	{"Host", 140, func(r row) string { return r.host }, func(a, b row) int { return cmp.Compare(strings.ToLower(a.host), strings.ToLower(b.host)) }},
 	{"Service", 170, func(r row) string { return r.service }, func(a, b row) int { return cmp.Compare(strings.ToLower(a.service), strings.ToLower(b.service)) }},
@@ -80,6 +91,37 @@ var columns = []column{
 	{"Duration", 112, func(r row) string { return duration(r.since) }, func(a, b row) int { return b.since.Compare(a.since) }},
 	{"Attempt", 72, func(r row) string { return r.attempt }, func(a, b row) int { return cmp.Compare(a.attempt, b.attempt) }},
 	{"Status information", 0, func(r row) string { return r.info }, func(a, b row) int { return cmp.Compare(a.info, b.info) }},
+}
+
+// historyColumns describe incidents: when they began, when they ended and
+// how long they lasted.
+var historyColumns = []column{
+	columns[0],
+	columns[1],
+	columns[2],
+	{"Started", 104, func(r row) string { return clock(r.start) }, func(a, b row) int { return a.start.Compare(b.start) }},
+	{"Ended", 104, func(r row) string {
+		if r.end.IsZero() {
+			return "ongoing"
+		}
+		return clock(r.end)
+	}, func(a, b row) int { return a.end.Compare(b.end) }},
+	{"Duration", 112, func(r row) string { return r.lasted() }, func(a, b row) int { return cmp.Compare(a.span(), b.span()) }},
+	{"Status information", 0, func(r row) string { return r.info }, func(a, b row) int { return cmp.Compare(a.info, b.info) }},
+}
+
+func (r row) span() time.Duration {
+	if r.end.IsZero() {
+		return time.Since(r.start)
+	}
+	return r.end.Sub(r.start)
+}
+
+func (r row) lasted() string {
+	if r.start.IsZero() {
+		return ""
+	}
+	return span(r.span())
 }
 
 func clock(t time.Time) string {
@@ -96,7 +138,11 @@ func duration(since time.Time) string {
 	if since.IsZero() {
 		return ""
 	}
-	d := time.Since(since).Round(time.Second)
+	return span(time.Since(since))
+}
+
+func span(d time.Duration) string {
+	d = max(d.Round(time.Second), 0)
 	days := int(d.Hours()) / 24
 	h := int(d.Hours()) % 24
 	m := int(d.Minutes()) % 60
@@ -122,6 +168,9 @@ func attemptText(m monitor.CheckMeta) string {
 
 // buildRows turns the statuses into table rows for the current view.
 func (a *app) buildRows() []row {
+	if a.history {
+		return a.historyRows()
+	}
 	all := a.settings.ShowAll
 	var rows []row
 	for _, st := range a.statuses {
@@ -188,6 +237,44 @@ func (a *app) buildRows() []row {
 	return rows
 }
 
+// historyRows lists the incidents: open ones first, then newest first.
+func (a *app) historyRows() []row {
+	rows := make([]row, 0, len(a.incidents))
+	for _, in := range a.incidents {
+		r := row{
+			hostID: in.HostID, key: fmt.Sprint(in.ID), host: in.Host, service: in.Name,
+			state: in.Worst, info: in.Summary, incident: true, start: in.Start, end: in.End,
+		}
+		if in.Down() {
+			r.kind, r.service = rowDown, "Host"
+		}
+		if !in.Open() && in.Reason != "recovered" {
+			r.info = in.Reason + " · " + r.info
+		}
+		rows = append(rows, r)
+	}
+	cols := historyColumns
+	col, desc := a.sortCol, a.sortDesc
+	slices.SortStableFunc(rows, func(x, y row) int {
+		if col >= 0 && col < len(cols) {
+			if c := cols[col].cmp(x, y); c != 0 {
+				if desc {
+					return -c
+				}
+				return c
+			}
+		}
+		if xo, yo := x.end.IsZero(), y.end.IsZero(); xo != yo {
+			if xo {
+				return -1
+			}
+			return 1
+		}
+		return y.start.Compare(x.start)
+	})
+	return rows
+}
+
 // Row palette: saturated rows for problems, so the state reads at a glance
 // from across the room; plain dark rows for OK checks.
 var (
@@ -200,6 +287,12 @@ var (
 
 func (a *app) rowColors(r row, i int) (bg, fg, status color) {
 	switch {
+	case r.incident && !r.end.IsZero():
+		// Over: a plain row, the state only in the status column.
+		bg, fg, status = colCard, colTextDim, stateColor(r.state)
+		if r.kind == rowDown {
+			status = rgb(0xFF6B66)
+		}
 	case r.kind == rowDown:
 		bg, fg, status = rowDownBg, rgb(0xFFFFFF), rgb(0xFF6B66)
 	case r.kind == rowPaused || r.kind == rowPending:
@@ -309,14 +402,15 @@ func (a *app) paint() {
 
 // columnRects lays the columns out across width w.
 func (a *app) columnRects(w int32) []rect {
-	out := make([]rect, len(columns))
+	cols := a.cols()
+	out := make([]rect, len(cols))
 	x := int32(0)
 	fixed := int32(0)
-	for _, c := range columns {
+	for _, c := range cols {
 		fixed += a.s(c.width)
 	}
 	rest := max(w-fixed, a.s(160))
-	for i, c := range columns {
+	for i, c := range cols {
 		cw := a.s(c.width)
 		if c.width == 0 {
 			cw = rest
@@ -377,11 +471,15 @@ func (a *app) paintToolbar(c *canvas, cr rect) {
 
 	// Problems | All.
 	segW := a.s(76)
-	seg := rect{x, mid - a.s(14), x + 2*segW, mid + a.s(14)}
+	views := []string{"Problems", "All checks", "History"}
+	seg := rect{x, mid - a.s(14), x + int32(len(views))*segW, mid + a.s(14)}
 	c.fillRound(seg, a.s(7), colCard)
-	for i, label := range []string{"Problems", "All checks"} {
+	for i, label := range views {
 		r := rect{seg.Left + int32(i)*segW, seg.Top, seg.Left + int32(i+1)*segW, seg.Bottom}
-		active := a.settings.ShowAll == (i == 1)
+		active := !a.history && i < 2 && a.settings.ShowAll == (i == 1) || a.history && i == 2
+		if i == 2 && a.openIncidents() > 0 && !active {
+			c.fillCircle(r.Right-a.s(9), r.Top+a.s(8), a.s(3), colCrit)
+		}
 		fg := colTextDim
 		if active {
 			c.fillRound(rect{r.Left + a.s(3), r.Top + a.s(3), r.Right - a.s(3), r.Bottom - a.s(3)}, a.s(5), colBorderHi)
@@ -468,6 +566,7 @@ func (a *app) paintHeader(c *canvas, cr rect) {
 	top := a.s(toolbarH)
 	h := a.s(headerH)
 	c.fillRect(rect{0, top, cr.Right, top + h}, colHeader)
+	columns := a.cols()
 	for i, cr2 := range a.columnRects(cr.w()) {
 		r := rect{cr2.Left, top, cr2.Right, top + h}
 		col := colTextDim
@@ -497,6 +596,7 @@ func (a *app) paintRows(c *canvas, cr rect) {
 	rh := a.s(rowH)
 	a.contentH = int32(len(a.rows)) * rh
 	cols := a.columnRects(cr.w())
+	columns := a.cols()
 	y := top - a.scroll
 	for i, r := range a.rows {
 		rr := rect{0, y, cr.Right, y + rh}
@@ -538,6 +638,12 @@ func (a *app) paintRows(c *canvas, cr rect) {
 func (a *app) quietMessage() (string, color) {
 	n := len(a.statuses)
 	switch {
+	case a.history:
+		since := a.mon.Started.Format("15:04")
+		if time.Since(a.mon.Started) > 20*time.Hour {
+			since = a.mon.Started.Format("02/01 15:04")
+		}
+		return "No incidents since " + since + " · the history is kept in memory only", colOK
 	case n == 0:
 		return "Nothing monitored yet: click + Add", colAccent
 	case a.settings.ShowAll:
@@ -560,4 +666,14 @@ func plural(n int, one, many string) string {
 		return one
 	}
 	return many
+}
+
+func (a *app) openIncidents() int {
+	n := 0
+	for _, in := range a.incidents {
+		if in.Open() {
+			n++
+		}
+	}
+	return n
 }

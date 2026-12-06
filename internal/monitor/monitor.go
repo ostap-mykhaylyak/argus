@@ -65,9 +65,13 @@ type Monitor struct {
 	// Identity, when set before SetHosts, is presented to every agent.
 	Identity *Identity
 
+	// Started is when the monitor was created: the history begins here.
+	Started time.Time
+
 	mu       sync.Mutex
 	settings Settings
 	runs     map[string]*hostRun
+	history  history
 }
 
 type hostRun struct {
@@ -81,7 +85,7 @@ type hostRun struct {
 // New creates a monitor; call SetHosts to start polling.
 func New(s Settings, cb Callbacks) *Monitor {
 	s.normalize()
-	return &Monitor{cb: cb, settings: s, runs: map[string]*hostRun{}}
+	return &Monitor{cb: cb, settings: s, runs: map[string]*hostRun{}, Started: time.Now()}
 }
 
 // SetHosts starts, restarts or stops pollers so they match hosts. A host
@@ -103,12 +107,16 @@ func (m *Monitor) SetHosts(hosts []Host) {
 			r.cancel()
 			delete(m.runs, h.ID)
 		}
+		if h.Paused {
+			m.history.stop(h.ID, "monitoring paused", time.Now())
+		}
 		m.startLocked(h)
 	}
 	for id, r := range m.runs {
 		if !keep[id] {
 			r.cancel()
 			delete(m.runs, id)
+			m.history.stop(id, "host removed", time.Now())
 		}
 	}
 	m.changed()
@@ -150,6 +158,22 @@ func (m *Monitor) CheckNow(id string) {
 			}
 		}
 	}
+}
+
+// History returns the incidents seen since the monitor started, newest
+// first. Nothing of it is ever written to disk.
+func (m *Monitor) History() []Incident {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.history.snapshot()
+}
+
+// ClearHistory forgets the incidents that are over.
+func (m *Monitor) ClearHistory() {
+	m.mu.Lock()
+	m.history.clear()
+	m.mu.Unlock()
+	m.changed()
 }
 
 // Snapshot returns all statuses, worst first, then by name.
@@ -199,6 +223,7 @@ func (m *Monitor) loop(ctx context.Context, r *hostRun, h Host) {
 			return
 		}
 		events := r.tracker.observe(st)
+		m.history.reconcile(r.status.Host, r.tracker, st.LastCheck)
 		st.Pending = r.tracker.pending()
 		st.Meta = r.tracker.meta()
 		if !st.Reachable && st.Report == nil {

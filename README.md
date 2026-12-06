@@ -80,6 +80,14 @@ status information. Rows waiting for confirmation are drawn dimmer.
   half the screen, then scrolls. Only the width can be resized.
 - **Problems / All checks** switches between the problems only and every
   check of every host (OK rows are plain).
+- **History** (Ctrl+H, or Incident history in the tray menu) lists the
+  incidents since the console started: every confirmed problem with host,
+  check, worst state, when it started and ended (or "ongoing"), how long it
+  lasted and the last status information. Ongoing incidents keep the row
+  colours, finished ones are plain. A red dot on the tab means something is
+  still going on. The history is kept in memory only, never written to disk:
+  it is empty at every start and gone at exit. It keeps the last 1000
+  incidents; right-click → Clear finished incidents empties it.
 - Click a column header to sort by it, again to reverse, a third time to go
   back to the default order (worst first).
 - Double-click a row to recheck that host; right-click it to recheck, edit,

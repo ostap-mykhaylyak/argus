@@ -38,6 +38,8 @@ const (
 	cmdPauseHost
 	cmdRemoveHost
 	cmdCopyKey
+	cmdHistory
+	cmdClearHistory
 )
 
 type hitKind int
@@ -81,6 +83,10 @@ type app struct {
 	mon      *monitor.Monitor
 	identity *monitor.Identity
 	statuses []monitor.Status
+	// history shows the incident list instead of the checks; incidents
+	// live in the monitor's memory only.
+	history   bool
+	incidents []monitor.Incident
 
 	rows     []row
 	sortCol  int // -1: worst first
@@ -236,6 +242,7 @@ func (a *app) save() {
 func (a *app) refresh() {
 	if a.mon != nil {
 		a.statuses = a.mon.Snapshot()
+		a.incidents = a.mon.History()
 	}
 	worst := proto.OK
 	var down, crit, warn int
@@ -416,6 +423,7 @@ func (a *app) trayMenu() {
 	cmd := a.popup([]menuItem{
 		{id: cmdShow, label: "Show Argus"},
 		{id: cmdCheckAll, label: "Check all now", grayed: len(a.settings.Hosts) == 0},
+		{id: cmdHistory, label: "Incident history"},
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
 		{id: cmdAutostart, label: "Start with Windows", checked: autostartEnabled()},
@@ -446,6 +454,15 @@ func (a *app) cardMenu(id string) {
 }
 
 func (a *app) backgroundMenu() {
+	if a.history {
+		closed := len(a.incidents) - a.openIncidents()
+		a.command(a.popup([]menuItem{
+			{id: cmdClearHistory, label: "Clear finished incidents", grayed: closed == 0},
+			{},
+			{id: cmdCheckAll, label: "Check all now", grayed: len(a.settings.Hosts) == 0},
+		}), "")
+		return
+	}
 	cmd := a.popup([]menuItem{
 		{id: cmdAdd, label: "Add…"},
 		{id: cmdCheckAll, label: "Check all now", grayed: len(a.settings.Hosts) == 0},
@@ -478,6 +495,11 @@ func (a *app) command(cmd uintptr, id string) {
 		a.openDialog(nil)
 	case cmdCopyKey:
 		a.copyConsoleKey()
+	case cmdHistory:
+		a.show()
+		a.setView("History")
+	case cmdClearHistory:
+		a.mon.ClearHistory()
 	case cmdCheckHost:
 		a.mon.CheckNow(id)
 	case cmdEditHost:
@@ -501,6 +523,25 @@ func (a *app) command(cmd uintptr, id string) {
 		a.settings.Hosts = append(a.settings.Hosts[:i], a.settings.Hosts[i+1:]...)
 		a.applyHosts()
 	}
+}
+
+// setView switches between Problems, All checks and History. Only the first
+// two are remembered: the history is gone when the console exits.
+func (a *app) setView(label string) {
+	history := label == "History"
+	if history != a.history {
+		a.sortCol, a.sortDesc = -1, false // the columns differ
+	}
+	a.history = history
+	if !history {
+		if all := label != "Problems"; all != a.settings.ShowAll {
+			a.settings.ShowAll = all
+			a.save()
+		}
+	}
+	a.scroll = 0
+	a.fitHeight()
+	invalidate(a.hwnd)
 }
 
 func (a *app) openDialog(h *monitor.Host) {
@@ -635,11 +676,7 @@ func mainProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		case hitRecheck:
 			a.mon.CheckNow("")
 		case hitView:
-			a.settings.ShowAll = h.id != "Problems"
-			a.scroll = 0
-			a.save()
-			a.fitHeight()
-			invalidate(hwnd)
+			a.setView(h.id)
 		case hitColumn:
 			switch {
 			case a.sortCol != h.col:
@@ -689,6 +726,12 @@ func mainProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			a.mon.CheckNow("")
 		case ctrl && wp == 'N':
 			a.openDialog(nil)
+		case ctrl && wp == 'H':
+			if a.history {
+				a.setView("Problems")
+			} else {
+				a.setView("History")
+			}
 		case wp == 0x21: // PageUp
 			a.scroll -= clientRect(hwnd).h() * 3 / 4
 		case wp == 0x22: // PageDown
