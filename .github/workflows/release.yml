@@ -1,0 +1,61 @@
+name: release
+
+# Push a tag such as v1.0.0 to build the binaries and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+          GOOS=windows go vet ./...
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Build
+        env:
+          VERSION: ${{ github.ref_name }}
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          mkdir dist
+          flags="-s -w -X argus/internal/agent.Version=${VERSION}"
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags "$flags" -o dist/argus-agent ./cmd/argus-agent
+            tar -C dist -czf "dist/argus-agent_${VERSION}_linux_${arch}.tar.gz" argus-agent
+            rm dist/argus-agent
+            GOOS=windows GOARCH=$arch go build -trimpath -ldflags "$flags -H=windowsgui" -o "dist/argus_${VERSION}_windows_${arch}.exe" ./cmd/argus
+          done
+          cd dist && sha256sum * > SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<NOTES
+          **Console (Windows 10/11):** download \`argus_${VERSION}_windows_amd64.exe\` (arm64 for Windows on ARM) and run it. No installer, no runtime.
+
+          **Agent (Linux, x86-64 or ARM64):**
+
+          \`\`\`sh
+          tar xzf argus-agent_${VERSION}_linux_amd64.tar.gz
+          sudo install -m 755 argus-agent /usr/local/bin/argus-agent
+          sudo argus-agent --init --allow <console public IP>
+          \`\`\`
+
+          Check the downloads with \`sha256sum -c SHA256SUMS\`.
+          NOTES
+          gh release create "$VERSION" dist/* --title "argus $VERSION" --notes-file notes.md --verify-tag
