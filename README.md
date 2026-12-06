@@ -143,3 +143,7 @@ reset before TLS; TLS 1.2 is refused; HTTP/2 falls back to HTTP/1.1; `/`,
 `/admin`, `/../../etc/passwd` and `POST` all get 401 without the token; the
 10th failure gets 429 (and so does the right one while blocked); 20
 connections from one address keep 8 open; `govulncheck` finds nothing.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
