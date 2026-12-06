@@ -37,6 +37,7 @@ const (
 	cmdEditHost
 	cmdPauseHost
 	cmdRemoveHost
+	cmdCopyKey
 )
 
 type hitKind int
@@ -78,6 +79,7 @@ type app struct {
 
 	settings monitor.Settings
 	mon      *monitor.Monitor
+	identity *monitor.Identity
 	statuses []monitor.Status
 
 	rows     []row
@@ -417,6 +419,7 @@ func (a *app) trayMenu() {
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
 		{id: cmdAutostart, label: "Start with Windows", checked: autostartEnabled()},
+		{id: cmdCopyKey, label: "Copy console key"},
 		{},
 		{id: cmdExit, label: "Exit"},
 	})
@@ -449,6 +452,8 @@ func (a *app) backgroundMenu() {
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
 		{id: cmdAutostart, label: "Start with Windows", checked: autostartEnabled()},
+		{},
+		{id: cmdCopyKey, label: "Copy console key"},
 	})
 	a.command(cmd, "")
 }
@@ -471,6 +476,8 @@ func (a *app) command(cmd uintptr, id string) {
 		a.quit()
 	case cmdAdd:
 		a.openDialog(nil)
+	case cmdCopyKey:
+		a.copyConsoleKey()
 	case cmdCheckHost:
 		a.mon.CheckNow(id)
 	case cmdEditHost:

@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +56,11 @@ type Config struct {
 	// Token is the shared secret consoles send as a bearer token.
 	Token string `yaml:"token"`
 	// Allow lists the networks allowed to connect; empty allows any.
-	Allow    []string      `yaml:"allow"`
+	Allow []string `yaml:"allow"`
+	// Consoles lists the SHA-256 fingerprints of the consoles' client
+	// certificates. When set, a client without one of them fails the TLS
+	// handshake, from any address.
+	Consoles []string      `yaml:"consoles"`
 	Cert     string        `yaml:"cert"`
 	Key      string        `yaml:"key"`
 	Interval time.Duration `yaml:"interval"`
@@ -66,7 +71,8 @@ type Config struct {
 	Services     []string  `yaml:"services"`
 	Commands     []Command `yaml:"commands"`
 
-	allow []netip.Prefix
+	allow    []netip.Prefix
+	consoles map[string]bool
 }
 
 // Defaults returns the configuration used for keys the file leaves out.
@@ -134,6 +140,14 @@ func (c *Config) validate() error {
 		}
 		c.allow = append(c.allow, p.Masked())
 	}
+	c.consoles = map[string]bool{}
+	for _, f := range c.Consoles {
+		fp, err := NormalizeFingerprint(f)
+		if err != nil {
+			return fmt.Errorf("config: consoles %q: %w", f, err)
+		}
+		c.consoles[fp] = true
+	}
 	for _, s := range c.Services {
 		if !unitName.MatchString(s) {
 			return fmt.Errorf("config: service %q: invalid unit name", s)
@@ -155,6 +169,25 @@ func (c *Config) validate() error {
 	}
 	return nil
 }
+
+// NormalizeFingerprint accepts a SHA-256 fingerprint in hex, with or without
+// colons or spaces, and returns it as 64 lower-case hex characters.
+func NormalizeFingerprint(f string) (string, error) {
+	f = strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(strings.TrimSpace(f)))
+	if len(f) != 64 {
+		return "", errors.New("must be 64 hex characters (SHA-256)")
+	}
+	if _, err := hex.DecodeString(f); err != nil {
+		return "", errors.New("not hex")
+	}
+	return f, nil
+}
+
+// ConsolesRequired reports whether clients must present a console certificate.
+func (c *Config) ConsolesRequired() bool { return len(c.consoles) > 0 }
+
+// ConsoleAllowed reports whether a client certificate fingerprint is listed.
+func (c *Config) ConsoleAllowed(fp string) bool { return c.consoles[fp] }
 
 // Allowed reports whether a client address may connect.
 func (c *Config) Allowed(a netip.Addr) bool {

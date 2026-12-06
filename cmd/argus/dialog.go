@@ -21,6 +21,7 @@ const (
 	idAddress     = 12
 	idToken       = 13
 	idFingerprint = 14
+	idCopyKey     = 15
 )
 
 type field struct {
@@ -133,6 +134,8 @@ func newHostDialog(a *app, h *monitor.Host) (*hostDialog, error) {
 		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p(label)), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
 			uintptr(right-d.s(96)), uintptr(btnY), uintptr(d.s(96)), uintptr(d.s(36)), hwnd, uintptr(id), moduleHandle(), 0)
 	}
+	pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p("Copy console key")), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
+		uintptr(d.s(24)), uintptr(btnY), uintptr(d.s(150)), uintptr(d.s(36)), hwnd, idCopyKey, moduleHandle(), 0)
 	mk(idOK, "Save", cw-d.s(24))
 	mk(idCancel, "Cancel", cw-d.s(24)-d.s(96)-d.s(10))
 
@@ -321,6 +324,8 @@ func dialogProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			d.save()
 		case id == idCancel && (code == bnClicked || lp == 0):
 			d.close(nil)
+		case id == idCopyKey && code == bnClicked:
+			d.app.copyConsoleKey()
 		case code == enSetFocus:
 			d.focused = id
 			invalidate(hwnd)

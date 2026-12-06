@@ -108,14 +108,19 @@ func NewToken() string {
 // Server answers report requests.
 //
 // Defence in depth, from the outside in:
-//  1. the listener drops addresses outside the allow list before the TLS
-//     handshake, and caps connections globally and per address;
-//  2. TLS 1.3 only, HTTP/1.1 only (no HTTP/2 parser exposed), tight
+//  1. the listener drops, before the TLS handshake, addresses outside the
+//     allow list and sources blocked after failed attempts, and caps
+//     connections globally and per address;
+//  2. with consoles listed, the TLS handshake fails for any client without
+//     one of their certificates, so strangers never reach the HTTP code
+//     whatever their address;
+//  3. TLS 1.3 only, HTTP/1.1 only (no HTTP/2 parser exposed), tight
 //     timeouts and header limits;
-//  3. every request needs the bearer token before anything else is looked
+//  4. every request needs the bearer token before anything else is looked
 //     at, so unauthenticated clients learn nothing about the service;
-//  4. repeated bad tokens block the address (IPv6 by /64) for 10 minutes;
-//  5. the handler only serves a report built earlier by the collector:
+//  5. 10 failures (unknown certificate or bad token) block the source
+//     (IPv6 by /64) for 10 minutes;
+//  6. the handler only serves a report built earlier by the collector:
 //     no request can run a command or read a file.
 type Server struct {
 	cfg  *Config
@@ -148,15 +153,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !tokenOK(r.Header.Get("Authorization"), s.cfg.Token) {
-		if first, nowBlocked := s.fail.add(ip); first || nowBlocked {
-			// One line per address and window, not one per attempt: a
-			// flood of bad tokens must not flood the journal.
-			msg := "refused: bad token"
-			if nowBlocked {
-				msg = "blocked for 10 minutes after repeated bad tokens"
-			}
-			s.log.Warn(msg, "remote", ip)
-		}
+		s.refuse(ip, "refused: bad token")
 		time.Sleep(300 * time.Millisecond)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -172,6 +169,65 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rep)
+}
+
+// refuse records a failed attempt. It logs one line per source and window,
+// not one per attempt, so a flood cannot flood the journal.
+func (s *Server) refuse(ip netip.Addr, reason string) {
+	first, nowBlocked := s.fail.add(ip)
+	switch {
+	case nowBlocked:
+		s.log.Warn("blocked for 10 minutes after repeated failures", "remote", ip, "last", reason)
+	case first:
+		s.log.Warn(reason, "remote", ip)
+	}
+}
+
+var errUnknownConsole = errors.New("client certificate is not a listed console")
+
+// TLSConfig builds the server's TLS settings. With consoles listed it asks
+// every client for a certificate and fails the handshake unless its
+// fingerprint is listed; a missing or unknown certificate counts as a
+// failure for the source.
+func (s *Server) TLSConfig(cert tls.Certificate) *tls.Config {
+	base := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	}
+	if !s.cfg.ConsolesRequired() {
+		return base
+	}
+	base.ClientAuth = tls.RequireAnyClientCert
+	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		ip := addrOf(hello.Conn.RemoteAddr())
+		c := base.Clone()
+		c.GetConfigForClient = nil
+		// RequestClientCert, not Require: a client sending no certificate
+		// must still reach VerifyConnection so the attempt is counted.
+		c.ClientAuth = tls.RequestClientCert
+		c.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) > 0 && s.cfg.ConsoleAllowed(Fingerprint(cs.PeerCertificates[0].Raw)) {
+				return nil
+			}
+			reason := "refused: unknown console certificate"
+			if len(cs.PeerCertificates) == 0 {
+				reason = "refused: no console certificate"
+			}
+			s.refuse(ip, reason)
+			return errUnknownConsole
+		}
+		return c, nil
+	}
+	return base
+}
+
+func addrOf(a net.Addr) netip.Addr {
+	ap, err := netip.ParseAddrPort(a.String())
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ap.Addr().Unmap()
 }
 
 func tokenOK(header, token string) bool {
@@ -268,17 +324,18 @@ const (
 // guardListener filters connections before any TLS or HTTP code sees them.
 type guardListener struct {
 	net.Listener
-	cfg  *Config
-	log  *slog.Logger
-	slot chan struct{}
+	cfg     *Config
+	blocked func(netip.Addr) bool
+	log     *slog.Logger
+	slot    chan struct{}
 
 	mu       sync.Mutex
 	perAddr  map[netip.Prefix]int
 	lastNote time.Time
 }
 
-func newGuardListener(ln net.Listener, cfg *Config, log *slog.Logger) *guardListener {
-	return &guardListener{Listener: ln, cfg: cfg, log: log, slot: make(chan struct{}, maxConns), perAddr: map[netip.Prefix]int{}}
+func newGuardListener(ln net.Listener, cfg *Config, blocked func(netip.Addr) bool, log *slog.Logger) *guardListener {
+	return &guardListener{Listener: ln, cfg: cfg, blocked: blocked, log: log, slot: make(chan struct{}, maxConns), perAddr: map[netip.Prefix]int{}}
 }
 
 func (g *guardListener) Accept() (net.Conn, error) {
@@ -295,6 +352,11 @@ func (g *guardListener) Accept() (net.Conn, error) {
 		ip := ap.Addr().Unmap()
 		if !g.cfg.Allowed(ip) {
 			g.note("dropped connection from an address outside the allow list", ip)
+			abort(c)
+			continue
+		}
+		if g.blocked(ip) {
+			g.note("dropped connection from a source blocked after failed attempts", ip)
 			abort(c)
 			continue
 		}
@@ -377,11 +439,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    4 << 10,
-		TLSConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{"http/1.1"},
-		},
+		TLSConfig:         s.TLSConfig(cert),
 		// A non-nil empty map turns HTTP/2 off: one protocol, one parser.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ErrorLog:     slog.NewLogLogger(slog.DiscardHandler, slog.LevelDebug),
@@ -392,11 +450,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		defer cancel()
 		_ = srv.Shutdown(sh)
 	}()
-	if len(s.cfg.Allow) == 0 {
-		s.log.Warn("allow list is empty: any address can reach the agent; set allow: in the config to the console's address")
+	if len(s.cfg.Allow) == 0 && !s.cfg.ConsolesRequired() {
+		s.log.Warn("neither consoles nor allow is set: any address can reach the HTTP layer and try the token; run argus-agent --add-console with the key the console shows")
 	}
-	s.log.Info("listening", "addr", ln.Addr().String(), "fingerprint", Fingerprint(cert.Certificate[0]))
-	err = srv.ServeTLS(newGuardListener(ln, s.cfg, s.log), "", "")
+	s.log.Info("listening", "addr", ln.Addr().String(), "fingerprint", Fingerprint(cert.Certificate[0]),
+		"consoles", len(s.cfg.Consoles), "allow", len(s.cfg.Allow))
+	err = srv.ServeTLS(newGuardListener(ln, s.cfg, s.fail.blocked, s.log), "", "")
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

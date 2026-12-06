@@ -181,6 +181,7 @@ const (
 
 	mbYesNo       = 0x0004
 	mbIconWarning = 0x0030
+	mbIconInfo    = 0x0040
 	mbTopmost     = 0x00040000
 	idYes         = 6
 

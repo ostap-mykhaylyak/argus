@@ -2,6 +2,7 @@
 //
 //	argus-agent                 run (what the systemd unit does)
 //	argus-agent --init          create config, certificate and systemd unit
+//	argus-agent --add-console K authorise a console by the key it shows
 //	argus-agent --check         print one report and exit
 //	argus-agent --fingerprint   print the certificate fingerprint
 package main
@@ -36,6 +37,8 @@ func main() {
 		fingerprint = flag.Bool("fingerprint", false, "print the certificate fingerprint and exit")
 		version     = flag.Bool("version", false, "print the version and exit")
 		allow       = flag.String("allow", "", "with --init: comma-separated addresses or networks allowed to connect (the console's public IP)")
+		consoles    = flag.String("console", "", "with --init: comma-separated console keys (the console shows its key under Copy console key)")
+		addConsole  = flag.String("add-console", "", "authorise a console key in the existing config and restart the service")
 	)
 	flag.Parse()
 
@@ -44,7 +47,9 @@ func main() {
 	case *version:
 		fmt.Println("argus-agent", agent.Version)
 	case *doInit:
-		err = runInit(*cfgPath, *allow)
+		err = runInit(*cfgPath, *allow, *consoles)
+	case *addConsole != "":
+		err = runAddConsole(*cfgPath, *addConsole)
 	case *fingerprint:
 		err = printFingerprint(*cfgPath)
 	case *doCheck:
@@ -124,8 +129,14 @@ listen: ":%d"
 # Consoles send this as a bearer token. Keep it secret.
 token: "%s"
 
+# Console keys (SHA-256 of each console's client certificate). When set,
+# a client without one of these certificates fails the TLS handshake, from
+# any address: the right choice when the console has no fixed IP. Add one
+# with: argus-agent --add-console <key>
+consoles: %s
+
 # Networks allowed to connect (addresses or CIDR), checked before TLS.
-# Empty allows any address: list the console's public IP or your VPN,
+# Empty allows any address. Use it when the console has a fixed IP or a VPN,
 # e.g. ["203.0.113.7", "10.8.0.0/24"].
 allow: %s
 
@@ -213,7 +224,101 @@ WantedBy=multi-user.target
 
 const unitPath = "/etc/systemd/system/argus-agent.service"
 
-func runInit(cfgPath, allow string) error {
+// parseConsoles validates comma-separated console keys and returns them
+// quoted for YAML.
+func parseConsoles(list string) ([]string, error) {
+	var out []string
+	for _, k := range strings.Split(list, ",") {
+		if k = strings.TrimSpace(k); k == "" {
+			continue
+		}
+		fp, err := agent.NormalizeFingerprint(k)
+		if err != nil {
+			return nil, fmt.Errorf("console key %q: %w", k, err)
+		}
+		out = append(out, fp)
+	}
+	return out, nil
+}
+
+func yamlList(items []string) string {
+	q := make([]string, len(items))
+	for i, it := range items {
+		q[i] = strconv.Quote(it)
+	}
+	return "[" + strings.Join(q, ", ") + "]"
+}
+
+// runAddConsole adds a console key to the consoles: line of the config,
+// keeping the rest of the file (and its owner and mode) as it is.
+func runAddConsole(cfgPath, key string) error {
+	keys, err := parseConsoles(key)
+	if err != nil {
+		return err
+	}
+	cfg, err := agent.LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	have := cfg.Consoles
+	for _, k := range keys {
+		if !cfg.ConsoleAllowed(k) {
+			have = append(have, k)
+		}
+	}
+	if len(have) == len(cfg.Consoles) {
+		fmt.Println("this console is already authorised")
+		return nil
+	}
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	line := "consoles: " + yamlList(have)
+	lines := strings.Split(string(b), "\n")
+	found := false
+	for i, l := range lines {
+		if strings.HasPrefix(l, "consoles:") {
+			if rest := strings.TrimSpace(strings.TrimPrefix(l, "consoles:")); rest == "" {
+				return fmt.Errorf("%s lists consoles over several lines: add the key there by hand", cfgPath)
+			}
+			lines[i], found = line, true
+		}
+	}
+	if !found {
+		lines = append(lines, "", "# Console keys; see argus-agent --help.", line, "")
+	}
+	out := strings.Join(lines, "\n")
+	if _, err := agent.ParseConfig([]byte(out)); err != nil {
+		return fmt.Errorf("the edited config would not load: %w", err)
+	}
+	// Truncating in place keeps the file's owner and mode.
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(out)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Printf("authorised the console in %s (%d console(s) now)\n", cfgPath, len(have))
+	if os.Geteuid() == 0 {
+		if _, err := exec.LookPath("systemctl"); err == nil {
+			if out, err := exec.Command("systemctl", "try-restart", "argus-agent").CombinedOutput(); err != nil {
+				return fmt.Errorf("systemctl try-restart argus-agent: %v: %s", err, strings.TrimSpace(string(out)))
+			}
+			fmt.Println("restarted argus-agent: from now on only listed consoles can connect")
+			return nil
+		}
+	}
+	fmt.Println("restart the agent to apply it")
+	return nil
+}
+
+func runInit(cfgPath, allow, consoles string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("--init needs root")
 	}
@@ -234,6 +339,10 @@ func runInit(cfgPath, allow string) error {
 		}
 		allowList = append(allowList, strconv.Quote(a))
 	}
+	consoleKeys, err := parseConsoles(consoles)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(cfgPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
@@ -253,7 +362,7 @@ func runInit(cfgPath, allow string) error {
 	certPath := filepath.Join(dir, "agent.crt")
 	keyPath := filepath.Join(dir, "agent.key")
 	if _, err := os.Stat(cfgPath); errors.Is(err, fs.ErrNotExist) {
-		body := fmt.Sprintf(configTemplate, proto.DefaultPort, agent.NewToken(), "["+strings.Join(allowList, ", ")+"]", certPath, keyPath)
+		body := fmt.Sprintf(configTemplate, proto.DefaultPort, agent.NewToken(), yamlList(consoleKeys), "["+strings.Join(allowList, ", ")+"]", certPath, keyPath)
 		f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 		if err != nil {
 			return err
@@ -319,14 +428,18 @@ argus-agent is running. In the argus console add this host with:
   Token        %s
   Fingerprint  %s
 
-Open TCP port %s in the firewall for the console's address only.
-`, hostnameOr("this-server"), portOf(cfg.Listen), cfg.Token, fp, portOf(cfg.Listen))
-	if len(cfg.Allow) == 0 {
-		fmt.Printf(`
-WARNING: the allow list is empty, so any address on the internet can reach
-the agent (it still needs the token). Put the console's public IP in
-%s under allow:, or run --init again with --allow, then restart.
-`, cfgPath)
+`, hostnameOr("this-server"), portOf(cfg.Listen), cfg.Token, fp)
+	if cfg.ConsolesRequired() {
+		fmt.Printf("\nOnly the %d listed console(s) can connect, from any address.\n", len(cfg.Consoles))
+	}
+	if len(cfg.Allow) == 0 && !cfg.ConsolesRequired() {
+		fmt.Print(`
+WARNING: no console key and no allow list, so anyone on the internet can
+reach the agent's HTTP layer and try the token. In the console, right-click
+the list and choose "Copy console key", then run here:
+
+  sudo argus-agent --add-console <key>
+`)
 	}
 	return nil
 }

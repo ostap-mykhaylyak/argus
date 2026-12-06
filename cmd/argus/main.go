@@ -58,6 +58,12 @@ func main() {
 		Events:  a.onEvents,
 		Pinned:  a.onPinned,
 	})
+	if id, err := monitor.LoadIdentity(); err != nil {
+		logf("console certificate: %v", err)
+	} else {
+		a.identity = id
+		a.mon.Identity = id
+	}
 	a.mon.SetHosts(a.settings.Hosts)
 	a.refresh()
 	if err := registerProtocol(); err != nil {

@@ -99,7 +99,7 @@ func TestPollAgent(t *testing.T) {
 	defer m.Stop()
 
 	h := Host{ID: "1", Name: "t", Address: addr, Token: token}
-	c := newClient(h, func(fp string) { mu.Lock(); pinned = fp; mu.Unlock() })
+	c := newClient(h, nil, func(fp string) { mu.Lock(); pinned = fp; mu.Unlock() })
 	st := m.poll(context.Background(), c, h)
 	if !st.Reachable || st.Report == nil || len(st.Report.Checks) == 0 {
 		t.Fatalf("poll failed: %+v", st)
@@ -112,12 +112,12 @@ func TestPollAgent(t *testing.T) {
 
 	bad := h
 	bad.Token = "wrong"
-	if st := m.poll(context.Background(), newClient(bad, func(string) {}), bad); st.Reachable || !strings.Contains(st.Err, "token") {
+	if st := m.poll(context.Background(), newClient(bad, nil, func(string) {}), bad); st.Reachable || !strings.Contains(st.Err, "token") {
 		t.Fatalf("bad token: %+v", st)
 	}
 	other := h
 	other.Fingerprint = strings.Repeat("0", 64)
-	if st := m.poll(context.Background(), newClient(other, func(string) {}), other); st.Reachable || !strings.Contains(st.Err, "pinned") {
+	if st := m.poll(context.Background(), newClient(other, nil, func(string) {}), other); st.Reachable || !strings.Contains(st.Err, "pinned") {
 		t.Fatalf("wrong pin: %+v", st)
 	}
 
@@ -178,5 +178,56 @@ func TestMetaDuration(t *testing.T) {
 	tr.observe(st(t0.Add(3*time.Minute), proto.Warning))
 	if m := tr.meta()["c"]; !m.Since.Equal(t0.Add(2*time.Minute)) || m.Attempt != 2 || m.Pending {
 		t.Fatalf("confirmed: %+v", m)
+	}
+}
+
+// With consoles listed, only a console presenting a listed certificate gets
+// through the TLS handshake; the others get a clear error.
+func TestConsoleCertificates(t *testing.T) {
+	t.Setenv("ARGUS_HOME", t.TempDir())
+	id, err := LoadIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := LoadIdentity()
+	if err != nil || again.Key != id.Key {
+		t.Fatalf("identity not stable: %v %q %q", err, again.Key, id.Key)
+	}
+
+	dir := t.TempDir()
+	if err := agent.GenerateCert(dir+"/a.crt", dir+"/a.key"); err != nil {
+		t.Fatal(err)
+	}
+	token := agent.NewToken()
+	cfg, err := agent.ParseConfig([]byte("token: " + token + "\nconsoles: [\"" + id.Key + "\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	col := agent.NewCollector(cfg, log)
+	col.Collect(context.Background())
+	as := agent.NewServer(cfg, col, log)
+	srv := httptest.NewUnstartedServer(as)
+	cert, _ := tls.LoadX509KeyPair(dir+"/a.crt", dir+"/a.key")
+	srv.TLS = as.TLSConfig(cert)
+	srv.StartTLS()
+	defer srv.Close()
+
+	m := New(DefaultSettings(), Callbacks{})
+	defer m.Stop()
+	h := Host{ID: "1", Name: "t", Address: strings.TrimPrefix(srv.URL, "https://"), Token: token}
+	if st := m.poll(context.Background(), newClient(h, id, func(string) {}), h); !st.Reachable {
+		t.Fatalf("listed console refused: %+v", st)
+	}
+	if st := m.poll(context.Background(), newClient(h, nil, func(string) {}), h); st.Reachable || !strings.Contains(st.Err, "not authorised") {
+		t.Fatalf("console without certificate: %+v", st)
+	}
+	t.Setenv("ARGUS_HOME", t.TempDir())
+	stranger, err := LoadIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := m.poll(context.Background(), newClient(h, stranger, func(string) {}), h); st.Reachable || !strings.Contains(st.Err, "not authorised") {
+		t.Fatalf("unlisted console: %+v", st)
 	}
 }

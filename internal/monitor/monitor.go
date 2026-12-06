@@ -61,6 +61,8 @@ type Callbacks struct {
 // Monitor polls every host on its own goroutine.
 type Monitor struct {
 	cb Callbacks
+	// Identity, when set before SetHosts, is presented to every agent.
+	Identity *Identity
 
 	mu       sync.Mutex
 	settings Settings
@@ -179,7 +181,7 @@ func (m *Monitor) changed() {
 }
 
 func (m *Monitor) loop(ctx context.Context, r *hostRun, h Host) {
-	client := newClient(h, func(fp string) {
+	client := newClient(h, m.Identity, func(fp string) {
 		m.mu.Lock()
 		r.pinned = fp
 		m.mu.Unlock()
@@ -245,7 +247,7 @@ func (m *Monitor) poll(ctx context.Context, c *http.Client, h Host) Status {
 // errPinMismatch is returned when the agent's certificate is not the pinned one.
 var errPinMismatch = errors.New("certificate does not match the pinned fingerprint: the agent was reinstalled or the connection is intercepted")
 
-func newClient(h Host, pinned func(string)) *http.Client {
+func newClient(h Host, id *Identity, pinned func(string)) *http.Client {
 	var once sync.Once
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -269,6 +271,9 @@ func newClient(h Host, pinned func(string)) *http.Client {
 			return nil
 		},
 	}
+	if id != nil {
+		tlsCfg.Certificates = []tls.Certificate{id.Cert}
+	}
 	return &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
@@ -282,6 +287,10 @@ func newClient(h Host, pinned func(string)) *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
+
+// errConsoleNotListed is returned when the agent requires console
+// certificates and this console's key is not among them.
+var errConsoleNotListed = errors.New("this console is not authorised: right-click, Copy console key, then argus-agent --add-console <key> on the server")
 
 func fetch(ctx context.Context, c *http.Client, h Host) (*proto.Report, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+h.Address+proto.ReportPath, nil)
@@ -320,6 +329,10 @@ func friendlyErr(err error) error {
 		return errPinMismatch
 	case errors.Is(err, context.DeadlineExceeded):
 		return errors.New("no answer (timed out)")
+	case strings.Contains(err.Error(), "bad certificate"), strings.Contains(err.Error(), "certificate required"):
+		return errConsoleNotListed
+	case strings.Contains(err.Error(), "connection reset"), strings.Contains(err.Error(), "forcibly closed"):
+		return errors.New("connection reset by the agent: this address is outside its allow list or blocked for 10 minutes after failed attempts")
 	}
 	var ne *net.OpError
 	if errors.As(err, &ne) {

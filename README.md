@@ -31,15 +31,30 @@ Both binaries are static; the agent needs nothing installed on the server.
 
 ```sh
 sudo install -m 755 argus-agent /usr/local/bin/argus-agent
-sudo argus-agent --init --allow 203.0.113.7   # the console's public IP
+sudo argus-agent --init --console <key>
 ```
+
+`<key>` is the console's key: in Argus right-click the list (or the tray
+icon) and choose **Copy console key**; the Add host dialog has the same
+button. Each PC running Argus has its own key; list several separated by
+commas. Only those consoles can connect, **from any address**, which suits a
+console with no fixed IP.
 
 `--init` creates the `argus` system user, `/etc/argus/agent.yaml` with a random
 token, a self-signed certificate and the `argus-agent` systemd unit, starts it
 and prints the address, token and certificate fingerprint to enter in the
-console. `--allow` takes addresses or networks separated by commas; without it
-the agent warns that any address can reach it. Open TCP 7979 in the firewall
-for the console's address only as well: the two filters are independent.
+console.
+
+To authorise another console later (it restarts the agent):
+
+```sh
+sudo argus-agent --add-console <key>
+```
+
+If the console does have a fixed IP or a VPN, `--allow 203.0.113.7` (addresses
+or networks, comma-separated) also drops every other address before TLS; the
+two filters add up. With neither, the agent warns that anyone can reach its
+HTTP layer and try the token.
 
 Other commands: `argus-agent --check` prints the checks once,
 `argus-agent --fingerprint` prints the certificate fingerprint.
@@ -91,9 +106,17 @@ The agent is meant to face the internet, so it assumes every packet is hostile.
 Its only job is to hand out a read-only report: there is no endpoint that
 accepts input, runs a command or changes a setting.
 
-**Before TLS.** Addresses outside `allow:` are reset as soon as they connect,
-before any handshake, so they never reach the TLS or HTTP code and learn
-nothing (not even the certificate). At most 128 connections are open at once,
+**Console keys.** Every console creates its own client certificate (ECDSA
+P-256) on first start; its key is the SHA-256 of that certificate. An agent
+with `consoles:` set asks every client for a certificate and fails the TLS
+handshake unless it is one of the listed ones, so a stranger never reaches the
+HTTP code, even from an address you could not predict and even holding the
+token. A missing or unknown certificate counts as a failed attempt.
+
+**Before TLS.** Addresses outside `allow:` (when set), and sources blocked
+after 10 failed attempts, are reset as soon as they connect, before any
+handshake, so they never reach the TLS or HTTP code and learn nothing (not
+even the certificate). At most 128 connections are open at once,
 8 per address; extra ones are reset. Logs about dropped connections are rate
 limited so a flood cannot fill the disk.
 
@@ -105,7 +128,8 @@ given in the dialog, or trusted on first contact and then enforced.
 **Authentication first.** Every request is checked for the bearer token
 before anything else, so without it every path and method gets the same 401
 and nothing can be probed. The token (at least 32 characters) is compared in
-constant time; 10 bad tokens in 10 minutes block the source (the whole /64 for
+constant time; 10 failures (unknown certificate or bad token) in 10 minutes
+block the source (the whole /64 for
 IPv6, so rotating addresses does not help) and each failure waits 300 ms.
 Headers are capped at 4 KB, and slow or idle clients are cut off by timeouts
 (5 s for headers, 10 s per request, 60 s idle).
@@ -135,11 +159,13 @@ sudo systemctl edit argus-agent
 #   CapabilityBoundingSet=CAP_NET_RAW
 ```
 
-**Console.** Tokens are stored encrypted with Windows DPAPI, tied to the
-Windows user.
+**Console.** Tokens and the console's private key are stored encrypted with
+Windows DPAPI, tied to the Windows user.
 
-Tested in a lab with real systemd: an address outside the allow list gets a
-reset before TLS; TLS 1.2 is refused; HTTP/2 falls back to HTTP/1.1; `/`,
+Tested in a lab with real systemd: with `consoles:` set and no allow list, a
+client without a listed certificate fails the handshake even with the right
+token, after 10 tries it is reset before TLS, and listed consoles keep
+working; an address outside the allow list gets a reset before TLS; TLS 1.2 is refused; HTTP/2 falls back to HTTP/1.1; `/`,
 `/admin`, `/../../etc/passwd` and `POST` all get 401 without the token; the
 10th failure gets 429 (and so does the right one while blocked); 20
 connections from one address keep 8 open; `govulncheck` finds nothing.
