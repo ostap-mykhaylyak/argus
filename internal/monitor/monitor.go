@@ -49,6 +49,19 @@ type Status struct {
 	Pending   bool        // a change is being confirmed
 	// Meta holds duration and attempt per check ID, and HostKey.
 	Meta map[string]CheckMeta
+	// Acked holds the keys (HostKey or check IDs) whose problem was
+	// acknowledged: they stay listed, dimmed, and notify again only when
+	// their state changes.
+	Acked map[string]bool
+	// Downtime is the end of a maintenance window; zero when none. During
+	// it the host notifies nothing.
+	Downtime time.Time
+	// Unhandled is the worst state that is neither acknowledged nor in
+	// maintenance: what the tray icon and the counters show.
+	Unhandled proto.State
+	// Samples holds the recent values of the measured checks (response
+	// times, CPU, memory, disks), oldest first, for the trend lines.
+	Samples map[string][]float64
 }
 
 // Callbacks run on poller goroutines; the UI must hop to its own thread.
@@ -72,7 +85,19 @@ type Monitor struct {
 	settings Settings
 	runs     map[string]*hostRun
 	history  history
+	// acks and downtime outlive pollers restarted by an edit; like the
+	// history they are kept in memory only.
+	acks     map[string]map[string]proto.State // host ID → key → acknowledged state
+	downtime map[string]time.Time              // host ID → end of maintenance
 }
+
+// Version is the console's version, set at build time; agents older than it
+// get a warning to update.
+var Version = "dev"
+
+// maxSamples is how many values a trend line keeps (half an hour at the
+// default 30 s interval).
+const maxSamples = 60
 
 type hostRun struct {
 	cancel  context.CancelFunc
@@ -80,12 +105,15 @@ type hostRun struct {
 	status  Status
 	tracker *tracker
 	pinned  string // fingerprint trusted on first use by this poller
+	samples map[string][]float64
+	maint   bool // the last poll was inside a maintenance window
 }
 
 // New creates a monitor; call SetHosts to start polling.
 func New(s Settings, cb Callbacks) *Monitor {
 	s.normalize()
-	return &Monitor{cb: cb, settings: s, runs: map[string]*hostRun{}, Started: time.Now()}
+	return &Monitor{cb: cb, settings: s, runs: map[string]*hostRun{}, Started: time.Now(),
+		acks: map[string]map[string]proto.State{}, downtime: map[string]time.Time{}}
 }
 
 // SetHosts starts, restarts or stops pollers so they match hosts. A host
@@ -99,9 +127,9 @@ func (m *Monitor) SetHosts(hosts []Host) {
 		if r, ok := m.runs[h.ID]; ok {
 			old := r.status.Host
 			samePin := old.Fingerprint == h.Fingerprint || (old.Fingerprint == "" && h.Fingerprint == r.pinned)
-			sameProbe := old.Kind == h.Kind && old.Target == h.Target && old.Expect == h.Expect
+			sameProbe := old.probeKey() == h.probeKey()
 			if old.Address == h.Address && old.Token == h.Token && samePin && sameProbe && old.Paused == h.Paused {
-				r.status.Host = h // name only
+				r.status.Host = h // name or group only
 				continue
 			}
 			r.cancel()
@@ -117,6 +145,8 @@ func (m *Monitor) SetHosts(hosts []Host) {
 			r.cancel()
 			delete(m.runs, id)
 			m.history.stop(id, "host removed", time.Now())
+			delete(m.acks, id)
+			delete(m.downtime, id)
 		}
 	}
 	m.changed()
@@ -129,6 +159,7 @@ func (m *Monitor) startLocked(h Host) {
 		wake:    make(chan struct{}, 1),
 		status:  Status{Host: h, State: proto.Unknown},
 		tracker: newTracker(m.settings.Attempts),
+		samples: map[string][]float64{},
 	}
 	m.runs[h.ID] = r
 	if !h.Paused {
@@ -197,7 +228,7 @@ func rank(s Status) int {
 	if s.Host.Paused || !s.Polled {
 		return -1
 	}
-	return s.State.Severity()
+	return s.Unhandled.Severity()
 }
 
 func (m *Monitor) changed() {
@@ -224,12 +255,18 @@ func (m *Monitor) loop(ctx context.Context, r *hostRun, h Host) {
 		}
 		events := r.tracker.observe(st)
 		m.history.reconcile(r.status.Host, r.tracker, st.LastCheck)
+		m.dropStaleAcksLocked(h.ID, r.tracker)
+		events = m.maintenanceLocked(h.ID, r, events, st.LastCheck)
 		st.Pending = r.tracker.pending()
 		st.Meta = r.tracker.meta()
 		if !st.Reachable && st.Report == nil {
 			st.Report = r.status.Report
 		}
+		if st.Reachable {
+			r.addSamples(st.Report)
+		}
 		st.Host = r.status.Host // SetHosts may have renamed it meanwhile
+		m.decorateLocked(r, &st)
 		r.status = st
 		wait := time.Duration(m.settings.IntervalSeconds) * time.Second
 		if st.Pending {
@@ -278,6 +315,9 @@ func (m *Monitor) poll(ctx context.Context, c *http.Client, h Host) Status {
 		st.State = proto.Critical
 		return st
 	}
+	if !h.IsProbe() {
+		rep.Checks = append(rep.Checks, versionCheck(rep.Agent))
+	}
 	st.Reachable = true
 	st.Report = rep
 	st.State = rep.Worst()
@@ -292,7 +332,7 @@ func (m *Monitor) runProbe(ctx context.Context, h Host) (*proto.Report, error) {
 	m.mu.Lock()
 	th := m.settings.Probe
 	m.mu.Unlock()
-	return probe.Run(ctx, t, h.Expect, th)
+	return probe.Run(ctx, t, h.ProbeOptions(th))
 }
 
 // errPinMismatch is returned when the agent's certificate is not the pinned one.
@@ -382,7 +422,10 @@ func friendlyErr(err error) error {
 		return errors.New("no answer (timed out)")
 	case strings.Contains(err.Error(), "bad certificate"), strings.Contains(err.Error(), "certificate required"):
 		return errConsoleNotListed
-	case strings.Contains(err.Error(), "connection reset"), strings.Contains(err.Error(), "forcibly closed"):
+	case strings.Contains(err.Error(), "connection reset"), strings.Contains(err.Error(), "forcibly closed"),
+		errors.Is(err, io.EOF), strings.HasSuffix(err.Error(), ": EOF"):
+		// A reset before TLS can also arrive as a bare EOF (through NAT or a
+		// port proxy).
 		return errors.New("connection reset by the agent: this address is outside its allow list or blocked for 10 minutes after failed attempts")
 	}
 	var ne *net.OpError

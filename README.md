@@ -65,7 +65,24 @@ Built-in checks: CPU, load per core, memory, swap, every local filesystem
 (space and inodes), network rate, pending reboot (Debian/Ubuntu), systemd
 units listed under `services:`, and any Nagios plugin under `commands:`
 (exit code 0/1/2/3 is OK/WARNING/CRITICAL/UNKNOWN). Thresholds live in the
-agent config, so each server can have its own.
+agent config, so each server can have its own. Also, with nothing to
+configure:
+
+- **Failed units**: any systemd unit in the failed state is CRITICAL, with
+  its name (a timer or a backup job that broke, not only the services you
+  listed). `ignore_failed_units: ["backup-*.service"]` leaves some out;
+  `failed_units: false` turns it off.
+- **Updates** (Debian, Ubuntu): pending packages, from a simulated
+  `apt-get upgrade` once an hour (nothing is installed, apt's lists are
+  only read). Security updates make it a WARNING. `updates: false` turns it
+  off.
+- **Certificate files**: days left on `/etc/letsencrypt/live/*/cert.pem`,
+  one check per domain (WARNING at 21 days, CRITICAL at 7:
+  `thresholds: cert_days: {warn: 21, crit: 7}`). Other files with
+  `cert_files: ["/etc/ssl/shop/*.pem"]`; `cert_files: []` turns it off.
+  Certbot keeps `live/` root-only on some systems: the agent then skips it
+  quietly with the default, and reports it when the paths are yours.
+- **Agent version**: the console warns when an agent is older than itself.
 
 ## Console
 
@@ -80,6 +97,28 @@ status information. Rows waiting for confirmation are drawn dimmer.
   half the screen, then scrolls. Only the width can be resized.
 - **Problems / All checks** switches between the problems only and every
   check of every host (OK rows are plain).
+- **Acknowledge**: right-click a problem → Acknowledge this problem (or all
+  the host's problems). The row stays, faded and marked "Acknowledged", no
+  longer counts in the toolbar and the tray icon, and notifies again only
+  if it gets worse; it ends by itself once the check recovers.
+- **Maintenance**: right-click → Maintenance for 1 hour, 4 hours or until
+  tomorrow 08:00. The host's rows fade and nothing is notified; when the
+  window ends, whatever is still wrong is notified once. End maintenance
+  closes it early. Like the history, acknowledgements and maintenance
+  windows live in memory only and are gone when the console exits.
+- **Group**: an optional label per host ("customers", "office"), shown
+  dimmed before the name; sorting by Host sorts by group first.
+- **Filter**: just type in the window: the rows narrow to those containing
+  the text in group, host, service or status information. Backspace edits,
+  Esc or a click on the filter pill clears it.
+- **Trend**: measured checks (response times, ping, CPU, memory, disks)
+  draw their last 60 values as a small line at the end of the row.
+- **Notifications…** (tray or right-click menu) also sends every
+  notification to a **Telegram** chat through your bot (token from
+  @BotFather, kept encrypted with DPAPI) and/or a **webhook** (a JSON POST
+  with `title`, `body`, `level` = problem/recovery/info, `host`, `time`).
+  **Send a test** checks the settings. Muted means muted everywhere.
+
 - **History** (Ctrl+H, or Incident history in the tray menu) lists the
   incidents since the console started: every confirmed problem with host,
   check, worst state, when it started and ended (or "ongoing"), how long it
@@ -121,7 +160,23 @@ with nothing installed on the server. What to check decides the checks:
 | `http://intranet.local:8080/health` | the same, without the certificate |
 | `mail.example.com:25` | **Port 25**: open, and how long the connection took |
 | `tls://mail.example.com:465` | the port, then the **Certificate** of any TLS service (SMTPS, IMAPS, LDAPS…) |
+| `smtp://mail.example.com` (`:587` too), `imap://…`, `pop3://…` | the port, then **STARTTLS** and its **Certificate**: what most mail servers use. A server that does not offer STARTTLS is CRITICAL (mail would travel unencrypted) |
 | `example.com` or `192.0.2.7` | **Ping**: 4 echoes, average and worst round trip, loss (IPv4; no administrator rights needed) |
+
+Web pages, TLS and mail targets also get **Domain**: days left on the
+domain's registration, asked to the registry (RDAP, or whois for registries
+without it, as `.it`) twice a day in the background. WARNING under 30 days,
+CRITICAL under 7. The check appears once the registry has answered; a
+registry that publishes no date gives no check rather than an error.
+
+For web pages the dialog also takes:
+
+- **Text it must not contain**, such as `Error establishing a database
+  connection`: the page answers 200 but is broken.
+- **Expected HTTP status**: `301`, `200-299,304`. When set, redirects are
+  not followed, so a redirect can be the expected answer.
+- **Slow after, ms**: `3000/8000` overrides the response time thresholds
+  for this entry (a slow site by nature).
 
 A name that does not resolve, a refused or silent port, a page that does not
 answer or a host that does not reply to ping is DOWN, like an agent that
@@ -135,7 +190,8 @@ Thresholds are in `config.json` under `probe_thresholds` (defaults shown):
 "probe_thresholds": {
   "slow_warn_ms": 1500, "slow_crit_ms": 5000,
   "cert_warn_days": 21, "cert_crit_days": 7,
-  "ping_warn_ms": 150, "ping_crit_ms": 500
+  "ping_warn_ms": 150, "ping_crit_ms": 500,
+  "domain_warn_days": 30, "domain_crit_days": 7
 }
 ```
 

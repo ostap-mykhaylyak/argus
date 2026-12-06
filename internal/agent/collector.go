@@ -43,6 +43,9 @@ type Collector struct {
 	prevTX   uint64
 	prevNet  time.Time
 	hostname string
+
+	updates   *proto.Check // cached: apt is slow and its lists change daily
+	updatesAt time.Time
 }
 
 // NewCollector prepares a collector; call Run to start sampling.
@@ -108,19 +111,43 @@ func (c *Collector) Collect(ctx context.Context) *proto.Report {
 	if rb := checkReboot(); rb != nil {
 		r.Checks = append(r.Checks, *rb)
 	}
+	r.Checks = append(r.Checks, checkCertFiles(c.cfg.CertFiles, !c.cfg.certFilesDefault(), th.CertDays)...)
 
 	// Services and commands can block, so they run in parallel with a deadline.
 	var wg sync.WaitGroup
 	var svc []proto.Check
+	var failed *proto.Check
 	cmds := make([]proto.Check, len(c.cfg.Commands))
 	if len(c.cfg.Services) > 0 {
 		wg.Go(func() { svc = checkServices(ctx, c.cfg.Services) })
+	}
+	if c.cfg.FailedUnitsOn() {
+		wg.Go(func() { failed = checkFailedUnits(ctx, c.cfg.IgnoreFailedUnits) })
+	}
+	if c.cfg.UpdatesOn() && time.Since(c.updatesAt) > updatesEvery {
+		// apt can take a while: it runs on its own and the next reports
+		// carry its result.
+		c.updatesAt = time.Now()
+		go func() {
+			u := checkUpdates(ctx)
+			c.mu.Lock()
+			c.updates = u
+			c.mu.Unlock()
+		}()
 	}
 	for i, cmd := range c.cfg.Commands {
 		wg.Go(func() { cmds[i] = runCommand(ctx, cmd) })
 	}
 	wg.Wait()
 	r.Checks = append(r.Checks, svc...)
+	if failed != nil {
+		r.Checks = append(r.Checks, *failed)
+	}
+	c.mu.RLock()
+	if c.updates != nil {
+		r.Checks = append(r.Checks, *c.updates)
+	}
+	c.mu.RUnlock()
 	r.Checks = append(r.Checks, cmds...)
 
 	c.mu.Lock()

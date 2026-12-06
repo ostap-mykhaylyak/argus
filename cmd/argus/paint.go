@@ -41,19 +41,31 @@ type row struct {
 	// History rows: an incident from start to end (zero while open).
 	incident   bool
 	start, end time.Time
+	group      string
+	// handled: acknowledged, or the host is in maintenance.
+	handled bool
+	samples []float64 // recent values, for the trend line
 }
 
 func (r row) key2() string { return r.hostID + "\x00" + r.key }
 
-// severity orders rows worst first: down, critical, warning, unknown, OK.
+// severity orders rows worst first: down, critical, warning, unknown, then
+// the same once handled (acknowledged, maintenance), then OK.
 func (r row) severity() int {
+	sev := r.state.Severity()
 	switch r.kind {
 	case rowDown:
-		return 5
+		sev = 5
 	case rowPaused, rowPending:
 		return -1
 	}
-	return r.state.Severity()
+	if sev == 0 {
+		return 0
+	}
+	if r.handled {
+		return sev
+	}
+	return sev + 10
 }
 
 func (r row) statusText() string {
@@ -84,7 +96,12 @@ func (a *app) cols() []column {
 }
 
 var columns = []column{
-	{"Host", 140, func(r row) string { return r.host }, func(a, b row) int { return cmp.Compare(strings.ToLower(a.host), strings.ToLower(b.host)) }},
+	{"Host", 150, func(r row) string { return r.host }, func(a, b row) int {
+		if c := cmp.Compare(strings.ToLower(a.group), strings.ToLower(b.group)); c != 0 {
+			return c
+		}
+		return cmp.Compare(strings.ToLower(a.host), strings.ToLower(b.host))
+	}},
 	{"Service", 170, func(r row) string { return r.service }, func(a, b row) int { return cmp.Compare(strings.ToLower(a.service), strings.ToLower(b.service)) }},
 	{"Status", 92, row.statusText, func(a, b row) int { return cmp.Compare(a.severity(), b.severity()) }},
 	{"Last check", 92, func(r row) string { return clock(r.lastCheck) }, func(a, b row) int { return a.lastCheck.Compare(b.lastCheck) }},
@@ -175,7 +192,22 @@ func (a *app) buildRows() []row {
 	var rows []row
 	for _, st := range a.statuses {
 		h := st.Host
-		base := row{hostID: h.ID, host: h.Name, lastCheck: st.LastCheck}
+		base := row{hostID: h.ID, host: h.Name, group: h.Group, lastCheck: st.LastCheck}
+		maint := ""
+		if !st.Downtime.IsZero() {
+			maint = "Maintenance until " + clock(st.Downtime) + " · "
+		}
+		handle := func(r *row) {
+			if r.state == proto.OK && r.kind != rowDown {
+				return
+			}
+			switch {
+			case maint != "":
+				r.handled, r.info = true, maint+r.info
+			case st.Acked[r.key]:
+				r.handled, r.info = true, "Acknowledged · "+r.info
+			}
+		}
 		switch {
 		case h.Paused:
 			if all {
@@ -196,6 +228,7 @@ func (a *app) buildRows() []row {
 			r := base
 			r.kind, r.key, r.state, r.info = rowDown, monitor.HostKey, proto.Critical, st.Err
 			r.since, r.attempt, r.soft = m.Since, attemptText(m), m.Pending
+			handle(&r)
 			rows = append(rows, r)
 			if !all || st.Report == nil {
 				continue
@@ -213,9 +246,12 @@ func (a *app) buildRows() []row {
 			r.key, r.service, r.state, r.info = c.ID, c.Name, c.State, c.Summary
 			r.since, r.attempt, r.soft = m.Since, attemptText(m), m.Pending
 			r.stale = !st.Reachable
+			r.samples = st.Samples[c.ID]
+			handle(&r)
 			rows = append(rows, r)
 		}
 	}
+	rows = a.filtered(rows)
 	col, desc := a.sortCol, a.sortDesc
 	slices.SortStableFunc(rows, func(x, y row) int {
 		if col >= 0 && col < len(columns) {
@@ -251,8 +287,12 @@ func (a *app) historyRows() []row {
 		if !in.Open() && in.Reason != "recovered" {
 			r.info = in.Reason + " · " + r.info
 		}
+		if _, h := a.hostByID(in.HostID); h != nil {
+			r.group = h.Group
+		}
 		rows = append(rows, r)
 	}
+	rows = a.filtered(rows)
 	cols := historyColumns
 	col, desc := a.sortCol, a.sortDesc
 	slices.SortStableFunc(rows, func(x, y row) int {
@@ -273,6 +313,18 @@ func (a *app) historyRows() []row {
 		return y.start.Compare(x.start)
 	})
 	return rows
+}
+
+// filtered keeps the rows that contain the typed filter in the host, group,
+// service or status information.
+func (a *app) filtered(rows []row) []row {
+	f := strings.ToLower(strings.TrimSpace(a.filter))
+	if f == "" {
+		return rows
+	}
+	return slices.DeleteFunc(rows, func(r row) bool {
+		return !strings.Contains(strings.ToLower(r.group+" "+r.host+" "+r.service+" "+r.info), f)
+	})
 }
 
 // Row palette: saturated rows for problems, so the state reads at a glance
@@ -309,6 +361,15 @@ func (a *app) rowColors(r row, i int) (bg, fg, status color) {
 	if r.stale {
 		bg, fg = bg.mix(colBg, 0.6), fg.mix(colBg, 0.35)
 		status = status.mix(colBg, 0.35)
+	} else if r.handled && (r.end.IsZero() || !r.incident) {
+		// Known and taken care of: the colour stays, faded, so the row is
+		// still recognisable but no longer shouts.
+		bg = bg.mix(colBg, 0.72)
+		fg = colTextDim
+		status = stateColor(r.state).mix(colTextDim, 0.25)
+		if r.kind == rowDown {
+			status = rgb(0xFF6B66).mix(colTextDim, 0.25)
+		}
 	} else if r.soft && r.kind != rowPaused {
 		bg = bg.mix(colBg, 0.3) // not confirmed yet
 	}
@@ -436,16 +497,16 @@ func (a *app) paintToolbar(c *canvas, cr rect) {
 	for _, st := range a.statuses {
 		switch {
 		case st.Host.Paused || !st.Polled:
+		case st.Unhandled == proto.OK: // fine, or handled
+			ok++
 		case !st.Reachable:
 			down++
-		case st.State == proto.Critical:
+		case st.Unhandled == proto.Critical:
 			crit++
-		case st.State == proto.Warning:
+		case st.Unhandled == proto.Warning:
 			warn++
-		case st.State == proto.Unknown:
-			unk++
 		default:
-			ok++
+			unk++
 		}
 	}
 	ph := a.s(24)
@@ -491,6 +552,21 @@ func (a *app) paintToolbar(c *canvas, cr rect) {
 		a.hits = append(a.hits, hit{r: r, kind: hitView, id: label})
 	}
 	x = seg.Right + a.s(12)
+
+	// The filter, while one is typed: a pill that clears it when clicked.
+	if a.filter != "" {
+		label := "Filter: " + a.filter + "   ✕"
+		tw, _ := c.measure(label, a.font.smallBold)
+		r := rect{x, mid - ph/2, x + tw + a.s(24), mid + ph/2}
+		bg := colAccent.alpha(0x30)
+		if a.hot.kind == hitFilter {
+			bg = colAccent.alpha(0x50)
+		}
+		c.fillRound(r, ph/2, bg)
+		c.text(label, r, a.font.smallBold, colText, dtCenter|dtSingleLine|dtVCenter)
+		a.hits = append(a.hits, hit{r: r, kind: hitFilter})
+		x = r.Right + a.s(12)
+	}
 
 	// Right side: buttons, then the last update time.
 	right := cr.Right - pad
@@ -615,6 +691,22 @@ func (a *app) paintRows(c *canvas, cr rect) {
 			if ci == 0 && r.kind != rowPaused {
 				font = a.font.smallBold
 			}
+			if ci == 0 && r.group != "" {
+				// The group, dim, before the name.
+				g := r.group + " · "
+				gw, _ := c.measure(g, a.font.small)
+				gw = min(gw, cell.w()/2)
+				c.text(g, rect{cell.Left, cell.Top, cell.Left + gw, cell.Bottom}, a.font.small, tc.mix(bg, 0.4), dtSingleLine|dtVCenter|dtEndEllipsis)
+				cell.Left += gw
+			}
+			if ci == len(cols)-1 && len(r.samples) >= 3 {
+				sw := a.s(72)
+				if cell.w() > sw+a.s(120) {
+					spark := rect{cell.Right - sw - a.s(6), rr.Top + a.s(6), cell.Right - a.s(10), rr.Bottom - a.s(6)}
+					a.sparkline(c, spark, r.samples, tc.mix(bg, 0.25))
+					cell.Right = spark.Left - a.s(10)
+				}
+			}
 			c.text(columns[ci].text(r), cell, font, tc, dtSingleLine|dtVCenter|dtEndEllipsis)
 		}
 		if a.selected == r.key2() {
@@ -634,10 +726,38 @@ func (a *app) paintRows(c *canvas, cr rect) {
 	}
 }
 
+// sparkline draws the recent values as a line, scaled to their own range
+// (percentages to at least 0–100 is too flat to read; a trend is what
+// matters here).
+func (a *app) sparkline(c *canvas, r rect, v []float64, col color) {
+	lo, hi := v[0], v[0]
+	for _, x := range v {
+		lo, hi = min(lo, x), max(hi, x)
+	}
+	if span := hi - lo; span < max(hi*0.05, 1e-6) {
+		mid := (hi + lo) / 2
+		pad := max(hi*0.05, 0.5)
+		lo, hi = mid-pad, mid+pad
+	}
+	w := float32(max(a.s(1.4), 1))
+	step := float32(r.w()) / float32(len(v)-1)
+	y := func(x float64) float32 {
+		return float32(r.Bottom) - float32((x-lo)/(hi-lo))*float32(r.h())
+	}
+	for i := 1; i < len(v); i++ {
+		x0 := float32(r.Left) + step*float32(i-1)
+		c.line(x0, y(v[i-1]), x0+step, y(v[i]), w, col)
+	}
+	last := v[len(v)-1]
+	c.fillCircle(r.Right, int32(y(last)), a.s(4), col)
+}
+
 // quietMessage explains an empty table.
 func (a *app) quietMessage() (string, color) {
 	n := len(a.statuses)
 	switch {
+	case a.filter != "":
+		return "Nothing matches \"" + a.filter + "\" · Esc clears the filter", colTextDim
 	case a.history:
 		since := a.mon.Started.Format("15:04")
 		if time.Since(a.mon.Started) > 20*time.Hour {

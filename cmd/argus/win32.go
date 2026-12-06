@@ -120,6 +120,7 @@ const (
 	wmUser             = 0x0400
 	wmApp              = 0x8000
 	wmKeyDown          = 0x0100
+	wmChar             = 0x0102
 	wmActivateApp      = 0x001C
 	wmWindowPosChanged = 0x0047
 

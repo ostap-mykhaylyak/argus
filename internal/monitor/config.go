@@ -29,9 +29,21 @@ type Host struct {
 	// Target is what a probe checks: a URL, host:port, tls://host:port or a
 	// host to ping (see probe.Parse).
 	Target string `json:"target,omitempty"`
-	// Expect is text a probed web page must contain.
-	Expect  string `json:"expect,omitempty"`
-	Address string `json:"address,omitempty"` // agent host:port
+	// Expect is text a probed web page must contain, Reject text it must
+	// not contain.
+	Expect string `json:"expect,omitempty"`
+	Reject string `json:"reject,omitempty"`
+	// Status lists the fine HTTP codes ("200", "301", "200-299"); empty
+	// means anything below 400.
+	Status string `json:"status,omitempty"`
+	// SlowWarnMs and SlowCritMs override the response time thresholds for
+	// this entry; zero takes the global ones.
+	SlowWarnMs int    `json:"slow_warn_ms,omitempty"`
+	SlowCritMs int    `json:"slow_crit_ms,omitempty"`
+	Address    string `json:"address,omitempty"` // agent host:port
+	// Group is a free label ("customers", "office") shown before the name
+	// and matched by the filter.
+	Group string `json:"group,omitempty"`
 	// Token is kept sealed on disk (DPAPI on Windows); see SealedToken.
 	Token       string `json:"-"`
 	SealedToken string `json:"token,omitempty"`
@@ -59,7 +71,39 @@ type Settings struct {
 	Window  *Rect `json:"window,omitempty"`
 	// Probe holds the thresholds of agentless checks.
 	Probe probe.Thresholds `json:"probe_thresholds"`
-	Hosts []Host           `json:"hosts"`
+	// Notify sends the notifications beyond this PC as well.
+	Notify Notify `json:"notify,omitzero"`
+	Hosts  []Host `json:"hosts"`
+}
+
+// Notify holds the remote channels for notifications.
+type Notify struct {
+	// TelegramToken is a bot token from @BotFather, sealed on disk.
+	TelegramToken       string `json:"-"`
+	SealedTelegramToken string `json:"telegram_token,omitempty"`
+	TelegramChat        string `json:"telegram_chat,omitempty"`
+	// Webhook receives a JSON POST per notification.
+	Webhook string `json:"webhook,omitempty"`
+}
+
+// Enabled reports whether any remote channel is set.
+func (n Notify) Enabled() bool { return n.TelegramToken != "" || n.Webhook != "" }
+
+// ProbeOptions merges the entry's own settings over the global thresholds.
+func (h Host) ProbeOptions(global probe.Thresholds) probe.Options {
+	th := global
+	if h.SlowWarnMs > 0 {
+		th.SlowWarnMs = h.SlowWarnMs
+	}
+	if h.SlowCritMs > 0 {
+		th.SlowCritMs = h.SlowCritMs
+	}
+	return probe.Options{Expect: h.Expect, Reject: h.Reject, Status: h.Status, Thresholds: th}
+}
+
+// probeKey changes whenever what a probe checks changes.
+func (h Host) probeKey() string {
+	return fmt.Sprint(h.Kind, "|", h.Target, "|", h.Expect, "|", h.Reject, "|", h.Status, "|", h.SlowWarnMs, "/", h.SlowCritMs)
 }
 
 // KindProbe marks an agentless check.
@@ -144,6 +188,11 @@ func LoadSettings() (Settings, error) {
 		}
 		h.Token = tok
 	}
+	tok, err := unseal(s.Notify.SealedTelegramToken)
+	if err != nil {
+		return s, fmt.Errorf("telegram token: %w", err)
+	}
+	s.Notify.TelegramToken = tok
 	return s, nil
 }
 
@@ -166,6 +215,11 @@ func SaveSettings(s Settings) error {
 		h.SealedToken = sealed
 		out.Hosts[i] = h
 	}
+	sealed, err := seal(s.Notify.TelegramToken)
+	if err != nil {
+		return err
+	}
+	out.Notify.SealedTelegramToken = sealed
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err

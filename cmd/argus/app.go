@@ -3,15 +3,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"argus/internal/monitor"
+	"argus/internal/notify"
 	"argus/internal/proto"
 )
 
@@ -40,6 +44,15 @@ const (
 	cmdCopyKey
 	cmdHistory
 	cmdClearHistory
+	cmdAck
+	cmdAckAll
+	cmdUnack
+	cmdUnackAll
+	cmdMaint1h
+	cmdMaint4h
+	cmdMaintTomorrow
+	cmdMaintEnd
+	cmdNotifySettings
 )
 
 type hitKind int
@@ -51,6 +64,7 @@ const (
 	hitView
 	hitColumn
 	hitRow
+	hitFilter // the filter pill: clears it
 )
 
 type hit struct {
@@ -87,6 +101,8 @@ type app struct {
 	// live in the monitor's memory only.
 	history   bool
 	incidents []monitor.Incident
+	// filter narrows the rows to those containing it; typed in the window.
+	filter string
 
 	rows     []row
 	sortCol  int // -1: worst first
@@ -250,15 +266,18 @@ func (a *app) refresh() {
 		if st.Host.Paused || !st.Polled {
 			continue
 		}
-		if st.State.Worse(worst) {
-			worst = st.State
+		// Acknowledged problems and hosts in maintenance do not colour the
+		// icon: it shows what still needs someone.
+		if st.Unhandled.Worse(worst) {
+			worst = st.Unhandled
 		}
 		switch {
+		case st.Unhandled == proto.OK:
 		case !st.Reachable:
 			down++
-		case st.State == proto.Critical:
+		case st.Unhandled == proto.Critical:
 			crit++
-		case st.State == proto.Warning:
+		case st.Unhandled == proto.Warning:
 			warn++
 		}
 	}
@@ -348,7 +367,34 @@ func (a *app) flushNotifications() {
 		}
 		logf("notify: %s | %s", n.title, strings.ReplaceAll(n.body, "\n", " / "))
 		a.toaster.show(n)
+		a.sendRemote(n)
 	}
+}
+
+// sendRemote forwards a notification to Telegram and the webhook, in the
+// background; a failure is logged.
+func (a *app) sendRemote(n notification) {
+	cfg := a.settings.Notify
+	if !cfg.Enabled() {
+		return
+	}
+	ch := notify.Channels{TelegramToken: cfg.TelegramToken, TelegramChat: cfg.TelegramChat, Webhook: cfg.Webhook}
+	level := "problem"
+	if n.level&niifError == 0 && n.level&niifWarning == 0 {
+		level = "recovery"
+	}
+	host := ""
+	if _, h := a.hostByID(n.hostID); h != nil {
+		host = h.Name
+	}
+	m := notify.Message{Title: n.title, Body: n.body, Level: level, Host: host, Time: time.Now()}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := ch.Send(ctx, m); err != nil {
+			logf("remote notification failed: %v", err)
+		}
+	}()
 }
 
 func (a *app) flushPins() {
@@ -427,6 +473,7 @@ func (a *app) trayMenu() {
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
 		{id: cmdAutostart, label: "Start with Windows", checked: autostartEnabled()},
+		{id: cmdNotifySettings, label: "Notifications…"},
 		{id: cmdCopyKey, label: "Copy console key"},
 		{},
 		{id: cmdExit, label: "Exit"},
@@ -434,7 +481,9 @@ func (a *app) trayMenu() {
 	a.command(cmd, "")
 }
 
-func (a *app) cardMenu(id string) {
+// cardMenu is the menu of one row: key is the check (or HostKey) the row
+// shows, "" for a history row.
+func (a *app) cardMenu(id, key string) {
 	_, h := a.hostByID(id)
 	if h == nil {
 		return
@@ -443,14 +492,92 @@ func (a *app) cardMenu(id string) {
 	if h.Paused {
 		pause = "Resume monitoring"
 	}
-	cmd := a.popup([]menuItem{
-		{id: cmdCheckHost, label: "Check now", grayed: h.Paused},
-		{id: cmdEditHost, label: "Edit…"},
-		{id: cmdPauseHost, label: pause},
-		{},
-		{id: cmdRemoveHost, label: "Remove…"},
-	})
-	a.command(cmd, id)
+	var st monitor.Status
+	for _, s := range a.statuses {
+		if s.Host.ID == id {
+			st = s
+		}
+	}
+	items := []menuItem{{id: cmdCheckHost, label: "Check now", grayed: h.Paused}, {}}
+	problems := a.problemKeys(st)
+	unacked := 0
+	for _, k := range problems {
+		if !st.Acked[k] {
+			unacked++
+		}
+	}
+	isProblem := false
+	for _, k := range problems {
+		if k == key {
+			isProblem = true
+		}
+	}
+	switch {
+	case key != "" && st.Acked[key]:
+		items = append(items, menuItem{id: cmdUnack, label: "Remove acknowledgement"})
+	case isProblem:
+		items = append(items, menuItem{id: cmdAck, label: "Acknowledge this problem"})
+	}
+	if unacked > 1 || (unacked == 1 && !isProblem) {
+		items = append(items, menuItem{id: cmdAckAll, label: fmt.Sprintf("Acknowledge all %d problems of %s", unacked, h.Name)})
+	}
+	if len(st.Acked) > 1 {
+		items = append(items, menuItem{id: cmdUnackAll, label: "Remove all acknowledgements"})
+	}
+	if !st.Downtime.IsZero() {
+		items = append(items, menuItem{id: cmdMaintEnd, label: "End maintenance (until " + st.Downtime.Format("15:04") + ")"})
+	} else if !h.Paused {
+		items = append(items,
+			menuItem{id: cmdMaint1h, label: "Maintenance for 1 hour"},
+			menuItem{id: cmdMaint4h, label: "Maintenance for 4 hours"},
+			menuItem{id: cmdMaintTomorrow, label: "Maintenance until tomorrow 08:00"})
+	}
+	items = append(items, menuItem{},
+		menuItem{id: cmdEditHost, label: "Edit…"},
+		menuItem{id: cmdPauseHost, label: pause},
+		menuItem{},
+		menuItem{id: cmdRemoveHost, label: "Remove…"})
+	cmd := a.popup(items)
+	switch cmd {
+	case cmdAck:
+		a.mon.Acknowledge(id, key)
+	case cmdAckAll:
+		a.mon.Acknowledge(id, "")
+	case cmdUnack:
+		a.mon.Unacknowledge(id, key)
+	case cmdUnackAll:
+		a.mon.Unacknowledge(id, "")
+	case cmdMaint1h:
+		a.mon.SetDowntime(id, time.Now().Add(time.Hour))
+	case cmdMaint4h:
+		a.mon.SetDowntime(id, time.Now().Add(4*time.Hour))
+	case cmdMaintTomorrow:
+		n := time.Now()
+		a.mon.SetDowntime(id, time.Date(n.Year(), n.Month(), n.Day()+1, 8, 0, 0, 0, n.Location()))
+	case cmdMaintEnd:
+		a.mon.SetDowntime(id, time.Time{})
+	default:
+		a.command(cmd, id)
+	}
+}
+
+// problemKeys lists the keys of a host's current problems.
+func (a *app) problemKeys(st monitor.Status) []string {
+	if !st.Polled || st.Host.Paused {
+		return nil
+	}
+	if !st.Reachable {
+		return []string{monitor.HostKey}
+	}
+	var out []string
+	if st.Report != nil {
+		for _, c := range st.Report.Checks {
+			if c.State != proto.OK {
+				out = append(out, c.ID)
+			}
+		}
+	}
+	return out
 }
 
 func (a *app) backgroundMenu() {
@@ -469,6 +596,7 @@ func (a *app) backgroundMenu() {
 		{},
 		{id: cmdMute, label: "Mute notifications", checked: a.settings.Muted},
 		{id: cmdAutostart, label: "Start with Windows", checked: autostartEnabled()},
+		{id: cmdNotifySettings, label: "Notifications…"},
 		{},
 		{id: cmdCopyKey, label: "Copy console key"},
 	})
@@ -500,6 +628,8 @@ func (a *app) command(cmd uintptr, id string) {
 		a.setView("History")
 	case cmdClearHistory:
 		a.mon.ClearHistory()
+	case cmdNotifySettings:
+		a.openNotifySettings()
 	case cmdCheckHost:
 		a.mon.CheckNow(id)
 	case cmdEditHost:
@@ -539,6 +669,31 @@ func (a *app) setView(label string) {
 			a.save()
 		}
 	}
+	a.scroll = 0
+	a.fitHeight()
+	invalidate(a.hwnd)
+}
+
+func (a *app) openNotifySettings() {
+	if a.dialog != nil {
+		pSetForegroundWindow.Call(a.dialog.hwnd)
+		return
+	}
+	a.show()
+	d, err := newHostDialog(a, nil, modeNotify)
+	if err != nil {
+		messageBox(a.hwnd, err.Error(), "Argus", mbIconWarning|mbTopmost)
+		return
+	}
+	a.dialog = d
+}
+
+// setFilter narrows the rows; "" shows them all again.
+func (a *app) setFilter(f string) {
+	if f == a.filter {
+		return
+	}
+	a.filter = f
 	a.scroll = 0
 	a.fitHeight()
 	invalidate(a.hwnd)
@@ -690,6 +845,8 @@ func mainProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		case hitRow:
 			a.selected = h.key
 			invalidate(hwnd)
+		case hitFilter:
+			a.setFilter("")
 		}
 		return 0
 	case wmLButtonDblClk:
@@ -708,7 +865,11 @@ func mainProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		if h := a.hitTest(p.X, p.Y); h.kind == hitRow {
 			a.selected = h.key
 			invalidate(hwnd)
-			a.cardMenu(h.id)
+			key := ""
+			if !a.history {
+				_, key, _ = strings.Cut(h.key, "\x00")
+			}
+			a.cardMenu(h.id, key)
 		} else {
 			a.backgroundMenu()
 		}
@@ -718,6 +879,24 @@ func mainProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		a.scroll -= delta * a.s(56) / 120
 		a.clampScroll()
 		invalidate(hwnd)
+		return 0
+	case wmChar:
+		// Typing filters the rows; Backspace edits, Esc clears. Control
+		// shortcuts (Ctrl+H sends a backspace) are handled in WM_KEYDOWN.
+		if getKeyState(0x11) < 0 {
+			return 0
+		}
+		switch r := rune(wp); {
+		case r == 27:
+			a.setFilter("")
+		case r == 8:
+			if a.filter != "" {
+				_, n := utf8.DecodeLastRuneInString(a.filter)
+				a.setFilter(a.filter[:len(a.filter)-n])
+			}
+		case r >= 32 && len(a.filter) < 40:
+			a.setFilter(a.filter + string(r))
+		}
 		return 0
 	case wmKeyDown:
 		ctrl := getKeyState(0x11) < 0

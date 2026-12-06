@@ -31,7 +31,7 @@ jobs:
         run: |
           set -eu
           mkdir dist
-          flags="-s -w -X argus/internal/agent.Version=${VERSION}"
+          flags="-s -w -X argus/internal/agent.Version=${VERSION} -X argus/internal/monitor.Version=${VERSION}"
           for arch in amd64 arm64; do
             GOOS=linux GOARCH=$arch go build -trimpath -ldflags "$flags" -o dist/argus-agent ./cmd/argus-agent
             tar -C dist -czf "dist/argus-agent_${VERSION}_linux_${arch}.tar.gz" argus-agent

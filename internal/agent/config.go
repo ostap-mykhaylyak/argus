@@ -9,7 +9,10 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +43,9 @@ type Thresholds struct {
 	Swap   Threshold `yaml:"swap"`   // percent used
 	Disk   Threshold `yaml:"disk"`   // percent used, per mount
 	Inodes Threshold `yaml:"inodes"` // percent used, per mount
+	// CertDays is the days left on a certificate file, at or BELOW which
+	// it is a warning or critical.
+	CertDays Threshold `yaml:"cert_days"`
 }
 
 // Command is a Nagios-compatible plugin: exit code 0/1/2/3 is the state, the
@@ -70,6 +76,17 @@ type Config struct {
 	IgnoreMounts []string  `yaml:"ignore_mounts"`
 	Services     []string  `yaml:"services"`
 	Commands     []Command `yaml:"commands"`
+	// FailedUnits reports systemd units in the failed state (default on);
+	// IgnoreFailedUnits lists unit names or patterns (foo-*.service) left
+	// out.
+	FailedUnits       *bool    `yaml:"failed_units"`
+	IgnoreFailedUnits []string `yaml:"ignore_failed_units"`
+	// Updates reports pending package updates, security ones first
+	// (Debian and Ubuntu; default on).
+	Updates *bool `yaml:"updates"`
+	// CertFiles are glob patterns of PEM certificates whose expiry is
+	// checked. The default covers Let's Encrypt; an empty list turns it off.
+	CertFiles []string `yaml:"cert_files"`
 
 	allow    []netip.Prefix
 	consoles map[string]bool
@@ -83,15 +100,33 @@ func Defaults() Config {
 		Key:      DefaultKeyPath,
 		Interval: 10 * time.Second,
 		Thresholds: Thresholds{
-			CPU:    Threshold{Warn: 85, Crit: 95},
-			Load:   Threshold{Warn: 1.5, Crit: 3},
-			Memory: Threshold{Warn: 85, Crit: 95},
-			Swap:   Threshold{Warn: 50, Crit: 80},
-			Disk:   Threshold{Warn: 85, Crit: 95},
-			Inodes: Threshold{Warn: 85, Crit: 95},
+			CPU:      Threshold{Warn: 85, Crit: 95},
+			Load:     Threshold{Warn: 1.5, Crit: 3},
+			Memory:   Threshold{Warn: 85, Crit: 95},
+			Swap:     Threshold{Warn: 50, Crit: 80},
+			Disk:     Threshold{Warn: 85, Crit: 95},
+			Inodes:   Threshold{Warn: 85, Crit: 95},
+			CertDays: Threshold{Warn: 21, Crit: 7},
 		},
+		CertFiles: defaultCertFiles,
 	}
 }
+
+// defaultCertFiles is where certbot keeps the live certificates.
+var defaultCertFiles = []string{"/etc/letsencrypt/live/*/cert.pem"}
+
+// on reads an optional switch that defaults to true.
+func on(b *bool) bool { return b == nil || *b }
+
+// FailedUnitsOn reports whether failed systemd units are checked.
+func (c *Config) FailedUnitsOn() bool { return on(c.FailedUnits) }
+
+// UpdatesOn reports whether pending updates are checked.
+func (c *Config) UpdatesOn() bool { return on(c.Updates) }
+
+// certFilesDefault reports whether CertFiles is the built-in default, whose
+// unreadable directories are skipped quietly.
+func (c *Config) certFilesDefault() bool { return slices.Equal(c.CertFiles, defaultCertFiles) }
 
 var unitName = regexp.MustCompile(`^[A-Za-z0-9@._:-]+$`)
 
@@ -151,6 +186,19 @@ func (c *Config) validate() error {
 	for _, s := range c.Services {
 		if !unitName.MatchString(s) {
 			return fmt.Errorf("config: service %q: invalid unit name", s)
+		}
+	}
+	for _, p := range c.IgnoreFailedUnits {
+		if _, err := path.Match(p, ""); err != nil {
+			return fmt.Errorf("config: ignore_failed_units %q: %w", p, err)
+		}
+	}
+	for _, p := range c.CertFiles {
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("config: cert_files %q: use an absolute path", p)
+		}
+		if _, err := filepath.Match(p, ""); err != nil {
+			return fmt.Errorf("config: cert_files %q: %w", p, err)
 		}
 	}
 	seen := map[string]bool{}

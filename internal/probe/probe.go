@@ -1,6 +1,7 @@
 // Package probe checks a service from the console, with no agent on the
-// server: a web page (status, response time, expected text, certificate),
-// a TCP port, a TLS service's certificate, or ping. A probe returns the same
+// server: a web page (status, response time, expected text, certificate,
+// domain expiry), a TCP port, a TLS or STARTTLS service's certificate, or
+// ping. A probe returns the same
 // report an agent does, so the console tracks, lists and notifies both alike.
 package probe
 
@@ -29,7 +30,28 @@ const (
 	TCP              // host:port
 	TLS              // tls://host:port, a TLS service such as SMTPS or IMAPS
 	Ping             // a bare host name or address
+	SMTP             // smtp://host[:port], STARTTLS on a mail server
+	IMAP             // imap://host[:port], STARTTLS
+	POP3             // pop3://host[:port], STLS
 )
+
+// startTLS are the STARTTLS schemes and their default ports.
+var startTLS = map[string]struct {
+	kind Kind
+	port string
+}{"smtp": {SMTP, "25"}, "imap": {IMAP, "143"}, "pop3": {POP3, "110"}}
+
+func (k Kind) scheme() string {
+	for s, v := range startTLS {
+		if v.kind == k {
+			return s
+		}
+	}
+	return ""
+}
+
+// mail reports whether the kind upgrades the connection with STARTTLS.
+func (k Kind) mail() bool { return k == SMTP || k == IMAP || k == POP3 }
 
 // Target is a parsed probe target.
 type Target struct {
@@ -46,6 +68,8 @@ func (t Target) String() string {
 		return t.URL.String()
 	case TLS:
 		return "tls://" + net.JoinHostPort(t.Host, t.Port)
+	case SMTP, IMAP, POP3:
+		return t.Kind.scheme() + "://" + net.JoinHostPort(t.Host, t.Port)
 	case TCP:
 		return net.JoinHostPort(t.Host, t.Port)
 	}
@@ -62,6 +86,8 @@ func (t Target) Describe() string {
 		return "web page and response time"
 	case TLS:
 		return "port " + t.Port + " and its certificate"
+	case SMTP, IMAP, POP3:
+		return "port " + t.Port + ", STARTTLS and its certificate"
 	case TCP:
 		return "port " + t.Port
 	}
@@ -73,6 +99,7 @@ func (t Target) Describe() string {
 //	https://example.com/path   web page (http:// too)
 //	example.com:25             TCP port
 //	tls://mail.example.com:465 TLS port and certificate
+//	smtp://mail.example.com    STARTTLS certificate (imap://, pop3:// too)
 //	example.com                ping
 func Parse(s string) (Target, error) {
 	s = strings.TrimSpace(s)
@@ -114,7 +141,23 @@ func Parse(s string) (Target, error) {
 		}
 		return Target{Kind: TLS, Host: host, Port: port}, nil
 	case strings.Contains(s, "://"):
-		return Target{}, errors.New("use http://, https://, tls://, host:port or a bare host name")
+		scheme, rest, _ := strings.Cut(lower, "://")
+		st, ok := startTLS[scheme]
+		if !ok {
+			return Target{}, errors.New("use http://, https://, tls://, smtp://, imap://, pop3://, host:port or a bare host name")
+		}
+		rest = strings.TrimSuffix(s[len(scheme)+3:], "/")
+		host, port, err := net.SplitHostPort(rest)
+		if err != nil {
+			host, port = strings.Trim(rest, "[]"), st.port
+		}
+		if host == "" || strings.ContainsAny(host, "/?#@") {
+			return Target{}, fmt.Errorf("write %s://host or %s://host:port", scheme, scheme)
+		}
+		if err := checkPort(port); err != nil {
+			return Target{}, err
+		}
+		return Target{Kind: st.kind, Host: host, Port: port}, nil
 	}
 	if host, port, err := net.SplitHostPort(s); err == nil {
 		if host == "" {
@@ -148,6 +191,9 @@ type Thresholds struct {
 	CertCritDays int `json:"cert_crit_days,omitempty"`
 	PingWarnMs   int `json:"ping_warn_ms,omitempty"`
 	PingCritMs   int `json:"ping_crit_ms,omitempty"`
+	// Days left before the domain registration expires.
+	DomainWarnDays int `json:"domain_warn_days,omitempty"`
+	DomainCritDays int `json:"domain_crit_days,omitempty"`
 }
 
 // Normalize fills the zero values with the defaults.
@@ -163,6 +209,54 @@ func (t *Thresholds) Normalize() {
 	def(&t.CertCritDays, 7)
 	def(&t.PingWarnMs, 150)
 	def(&t.PingCritMs, 500)
+	def(&t.DomainWarnDays, 30)
+	def(&t.DomainCritDays, 7)
+}
+
+// Options are the per-target settings of a probe.
+type Options struct {
+	// Expect is text a web page must contain, Reject text it must not.
+	Expect, Reject string
+	// Status lists the HTTP status codes that are fine, such as "200",
+	// "301" or "200-299,304". Empty means anything below 400. When set,
+	// redirects are not followed: the first answer is judged.
+	Status     string
+	Thresholds Thresholds
+}
+
+// CheckStatus validates a status list.
+func CheckStatus(spec string) error {
+	_, err := statusMatcher(spec)
+	return err
+}
+
+func statusMatcher(spec string) (func(int) bool, error) {
+	spec = strings.ReplaceAll(strings.TrimSpace(spec), " ", "")
+	if spec == "" {
+		return func(code int) bool { return code < 400 }, nil
+	}
+	type span struct{ lo, hi int }
+	var spans []span
+	for part := range strings.SplitSeq(spec, ",") {
+		lo, hi, isRange := strings.Cut(part, "-")
+		if !isRange {
+			hi = lo
+		}
+		a, err1 := strconv.Atoi(lo)
+		b, err2 := strconv.Atoi(hi)
+		if err1 != nil || err2 != nil || a < 100 || b > 599 || a > b {
+			return nil, fmt.Errorf("status %q: write codes like 200, 301 or 200-299, separated by commas", part)
+		}
+		spans = append(spans, span{a, b})
+	}
+	return func(code int) bool {
+		for _, s := range spans {
+			if code >= s.lo && code <= s.hi {
+				return true
+			}
+		}
+		return false
+	}, nil
 }
 
 // Unreachable is returned when the service cannot be reached at all; the
@@ -171,9 +265,9 @@ type Unreachable struct{ Reason string }
 
 func (u *Unreachable) Error() string { return u.Reason }
 
-// Run checks a target once. expect, for web pages, is text the page must
-// contain. It returns *Unreachable when nothing answered.
-func Run(ctx context.Context, t Target, expect string, th Thresholds) (*proto.Report, error) {
+// Run checks a target once. It returns *Unreachable when nothing answered.
+func Run(ctx context.Context, t Target, o Options) (*proto.Report, error) {
+	th := o.Thresholds
 	th.Normalize()
 	rep := &proto.Report{Agent: "probe", Hostname: t.Host, Time: time.Now()}
 	addrs, err := net.DefaultResolver.LookupHost(ctx, t.Host)
@@ -182,14 +276,19 @@ func Run(ctx context.Context, t Target, expect string, th Thresholds) (*proto.Re
 	}
 	switch t.Kind {
 	case HTTP:
-		err = runHTTP(ctx, t, expect, th, rep)
-	case TCP, TLS:
+		err = runHTTP(ctx, t, o, th, rep)
+	case TCP, TLS, SMTP, IMAP, POP3:
 		err = runPort(ctx, t, th, rep)
 	case Ping:
 		err = runPing(ctx, t, addrs, th, rep)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if t.Kind != TCP && t.Kind != Ping {
+		if c := domainCheck(t.Host, th); c != nil {
+			rep.Checks = append(rep.Checks, *c)
+		}
 	}
 	return rep, nil
 }
@@ -236,7 +335,11 @@ func dialer(connect *time.Duration) func(ctx context.Context, network, addr stri
 	}
 }
 
-func runHTTP(ctx context.Context, t Target, expect string, th Thresholds, rep *proto.Report) error {
+func runHTTP(ctx context.Context, t Target, o Options, th Thresholds, rep *proto.Report) error {
+	fine, err := statusMatcher(o.Status)
+	if err != nil {
+		return err
+	}
 	var connect time.Duration
 	var first *tls.ConnectionState
 	tr := &http.Transport{
@@ -263,6 +366,9 @@ func runHTTP(ctx context.Context, t Target, expect string, th Thresholds, rep *p
 		Transport: tr,
 		Timeout:   12 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if o.Status != "" {
+				return http.ErrUseLastResponse // the expected code may be the redirect itself
+			}
 			if len(via) >= 5 {
 				return errors.New("more than 5 redirects")
 			}
@@ -284,10 +390,16 @@ func runHTTP(ctx context.Context, t Target, expect string, th Thresholds, rep *p
 	resp.Body.Close()
 
 	st := proto.OK
-	if resp.StatusCode >= 400 {
+	if !fine(resp.StatusCode) {
 		st = proto.Critical
 	}
 	summary := resp.Status
+	if o.Status != "" && st != proto.OK {
+		summary += " (expected " + o.Status + ")"
+	}
+	if loc := resp.Header.Get("Location"); o.Status != "" && loc != "" {
+		summary += " to " + loc
+	}
 	if resp.Request.URL.String() != t.URL.String() {
 		summary += " from " + resp.Request.URL.String()
 	}
@@ -299,17 +411,36 @@ func runHTTP(ctx context.Context, t Target, expect string, th Thresholds, rep *p
 	rep.Checks = append(rep.Checks,
 		proto.Check{ID: "http", Name: "HTTP", State: st, Summary: summary, Value: code},
 		withConnect(timeCheck("time", "Response time", ttfb, th.SlowWarnMs, th.SlowCritMs), connect))
-	if expect != "" {
-		c := proto.Check{ID: "content", Name: "Content", State: proto.OK, Summary: fmt.Sprintf("%q found", expect)}
-		if !strings.Contains(string(body), expect) {
-			c.State, c.Summary = proto.Critical, fmt.Sprintf("%q not found in the page", expect)
-		}
-		rep.Checks = append(rep.Checks, c)
+	if o.Expect != "" || o.Reject != "" {
+		rep.Checks = append(rep.Checks, contentCheck(string(body), o.Expect, o.Reject))
 	}
 	if t.URL.Scheme == "https" && first != nil {
 		rep.Checks = append(rep.Checks, certCheck(*first, t.Host, th))
 	}
 	return nil
+}
+
+// contentCheck looks for the text a page must contain and the text it must
+// not (an error message, a maintenance notice).
+func contentCheck(body, expect, reject string) proto.Check {
+	c := proto.Check{ID: "content", Name: "Content", State: proto.OK}
+	var ok []string
+	if expect != "" {
+		if !strings.Contains(body, expect) {
+			c.State, c.Summary = proto.Critical, fmt.Sprintf("%q not found in the page", expect)
+			return c
+		}
+		ok = append(ok, fmt.Sprintf("%q found", expect))
+	}
+	if reject != "" {
+		if strings.Contains(body, reject) {
+			c.State, c.Summary = proto.Critical, fmt.Sprintf("%q is in the page", reject)
+			return c
+		}
+		ok = append(ok, fmt.Sprintf("no %q", reject))
+	}
+	c.Summary = strings.Join(ok, ", ")
+	return c
 }
 
 func runPort(ctx context.Context, t Target, th Thresholds, rep *proto.Report) error {
@@ -323,10 +454,16 @@ func runPort(ctx context.Context, t Target, th Thresholds, rep *proto.Report) er
 	pc := timeCheck("port", "Port "+t.Port, connect, th.SlowWarnMs, th.SlowCritMs)
 	pc.Summary = "open, connected in " + pc.Summary
 	rep.Checks = append(rep.Checks, pc)
-	if t.Kind != TLS {
+	if t.Kind == TCP {
 		return nil
 	}
 	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+	if t.Kind.mail() {
+		if err := upgrade(c, t.Kind); err != nil {
+			rep.Checks = append(rep.Checks, proto.Check{ID: "cert", Name: "Certificate", State: proto.Critical, Summary: err.Error()})
+			return nil
+		}
+	}
 	tc := tls.Client(c, &tls.Config{ServerName: serverName(t.Host), InsecureSkipVerify: true})
 	if err := tc.HandshakeContext(ctx); err != nil {
 		rep.Checks = append(rep.Checks, proto.Check{ID: "cert", Name: "Certificate", State: proto.Critical,

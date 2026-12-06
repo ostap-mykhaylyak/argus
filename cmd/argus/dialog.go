@@ -3,15 +3,20 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"argus/internal/monitor"
+	"argus/internal/notify"
 	"argus/internal/probe"
 )
 
@@ -27,6 +32,19 @@ const (
 	idModeProbe   = 17
 	idTarget      = 18
 	idExpect      = 19
+	idGroup       = 20
+	idReject      = 21
+	idStatus      = 22
+	idSlow        = 23
+	idTgToken     = 24
+	idTgChat      = 25
+	idWebhook     = 26
+	idTest        = 27
+
+	// modeNotify is the notification settings, which share this dialog.
+	modeNotify = "notify"
+
+	wmAppTestDone = wmApp + 20
 )
 
 type field struct {
@@ -34,6 +52,7 @@ type field struct {
 	label    string
 	hint     string
 	password bool
+	half     bool // shares its row with the next half field
 	hwnd     uintptr
 	box      rect // client coordinates of the drawn field
 }
@@ -49,6 +68,13 @@ type hostDialog struct {
 	fields  []*field
 	focused int
 	errText string
+	// okText is a positive status line (the test was sent), shown where
+	// errors go.
+	okText string
+	width  float64
+
+	testMu     sync.Mutex
+	testResult error
 
 	titleFont, labelFont, editFont, hintFont uintptr
 	fieldBrush                               uintptr
@@ -68,27 +94,42 @@ func (d *hostDialog) s(v float64) int32 { return d.app.s(v) }
 // newHostDialog opens the add or edit dialog. mode picks the kind when
 // adding; when editing, the host's own kind is used.
 func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
-	d := &hostDialog{app: a, editing: h, mode: mode, tabs: h == nil}
+	d := &hostDialog{app: a, editing: h, mode: mode, tabs: h == nil && mode != modeNotify, width: 440}
 	if h != nil {
 		d.mode = h.Kind
 	}
-	if d.mode == monitor.KindProbe {
+	name := []*field{
+		{id: idName, label: "Name", hint: "Shown in the list and notifications.", half: true},
+		{id: idGroup, label: "Group (optional)", hint: "Shown before the name; the filter finds it.", half: true},
+	}
+	switch d.mode {
+	case modeNotify:
+		d.width = 480
 		d.fields = []*field{
-			{id: idName, label: "Name", hint: "Shown in the list and in notifications."},
-			{id: idTarget, label: "What to check", hint: "https://site.com · host:25 · tls://host:465 · host (ping)"},
-			{id: idExpect, label: "Text the page must contain (optional)", hint: "Web pages only: the check is critical when the text is missing."},
+			{id: idTgToken, label: "Telegram bot token", password: true, hint: "From @BotFather. Kept encrypted on this PC."},
+			{id: idTgChat, label: "Telegram chat ID", hint: "Your user or group ID; write to the bot once first."},
+			{id: idWebhook, label: "Webhook URL", hint: "Gets a JSON POST: title, body, level, host, time."},
 		}
-	} else {
+	case monitor.KindProbe:
+		d.width = 540
+		d.fields = append(name,
+			&field{id: idTarget, label: "What to check", hint: "https://site.com · host:25 · tls://host:465 · smtp://mail.host · imap:// · host (ping)"},
+			&field{id: idExpect, label: "Text the page must contain", hint: "Optional, web pages only.", half: true},
+			&field{id: idReject, label: "Text it must not contain", hint: "Optional, e.g. an error message.", half: true},
+			&field{id: idStatus, label: "Expected HTTP status", hint: "Optional, e.g. 301 or 200-299.", half: true},
+			&field{id: idSlow, label: "Slow after, ms", hint: "Optional: warning/critical, e.g. 3000/8000.", half: true},
+		)
+	default:
 		fpHint := "Leave empty to trust the certificate the agent shows on first contact."
 		if h != nil && h.Fingerprint != "" {
 			fpHint = "Pinned. Clear it only if the agent was reinstalled on purpose."
 		}
-		d.fields = []*field{
-			{id: idName, label: "Name", hint: "Shown in the list and in notifications."},
-			{id: idAddress, label: "Address", hint: "Host name or IP; port 7979 if not given."},
-			{id: idToken, label: "Token", password: true, hint: "From /etc/argus/agent.yaml on the server."},
-			{id: idFingerprint, label: "Certificate fingerprint (optional)", hint: fpHint},
-		}
+		d.width = 480
+		d.fields = append(name,
+			&field{id: idAddress, label: "Address", hint: "Host name or IP; port 7979 if not given."},
+			&field{id: idToken, label: "Token", password: true, hint: "From /etc/argus/agent.yaml on the server."},
+			&field{id: idFingerprint, label: "Certificate fingerprint (optional)", hint: fpHint},
+		)
 	}
 
 	if !dialogClassDone {
@@ -116,7 +157,7 @@ func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
 	b, _, _ := pCreateSolidBrush.Call(uintptr(colField.ref()))
 	d.fieldBrush = b
 
-	cw, ch := d.s(440), d.layout()
+	cw, ch := d.s(d.width), d.layout()
 	style := uintptr(wsCaption | wsSysMenu | wsClipChildren)
 	exStyle := uintptr(wsExTopmost | wsExDlgModalFrame | wsExControlParent)
 	wr := rect{0, 0, cw, ch}
@@ -129,7 +170,10 @@ func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
 	y = max(wa.Top, min(y, wa.Bottom-wr.h()))
 
 	title := "Add"
-	if h != nil {
+	switch {
+	case d.mode == modeNotify:
+		title = "Notifications"
+	case h != nil:
 		title = "Edit"
 	}
 	curDialog = d
@@ -159,9 +203,13 @@ func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
 		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p(label)), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
 			uintptr(right-d.s(96)), uintptr(btnY), uintptr(d.s(96)), uintptr(d.s(36)), hwnd, uintptr(id), moduleHandle(), 0)
 	}
-	if d.mode != monitor.KindProbe {
+	switch d.mode {
+	case "":
 		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p("Copy console key")), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
 			uintptr(d.s(24)), uintptr(btnY), uintptr(d.s(150)), uintptr(d.s(36)), hwnd, idCopyKey, moduleHandle(), 0)
+	case modeNotify:
+		pCreateWindowExW.Call(0, ptr(utf16p("BUTTON")), ptr(utf16p("Send a test")), wsChild|wsVisible|wsTabStop|bsOwnerDraw,
+			uintptr(d.s(24)), uintptr(btnY), uintptr(d.s(130)), uintptr(d.s(36)), hwnd, idTest, moduleHandle(), 0)
 	}
 	if d.tabs {
 		half := (cw - 2*d.s(24)) / 2
@@ -183,6 +231,18 @@ func newHostDialog(a *app, h *monitor.Host, mode string) (*hostDialog, error) {
 		d.set(idFingerprint, h.Fingerprint)
 		d.set(idTarget, h.Target)
 		d.set(idExpect, h.Expect)
+		d.set(idGroup, h.Group)
+		d.set(idReject, h.Reject)
+		d.set(idStatus, h.Status)
+		if h.SlowWarnMs > 0 || h.SlowCritMs > 0 {
+			d.set(idSlow, slowText(h.SlowWarnMs, h.SlowCritMs))
+		}
+	}
+	if d.mode == modeNotify {
+		n := a.settings.Notify
+		d.set(idTgToken, n.TelegramToken)
+		d.set(idTgChat, n.TelegramChat)
+		d.set(idWebhook, n.Webhook)
 	}
 	pEnableWindow.Call(a.hwnd, 0)
 	pShowWindow.Call(hwnd, swShow)
@@ -198,16 +258,32 @@ func (d *hostDialog) set(id int, v string) {
 	}
 }
 
-// layout places the fields and returns the client height.
+// layout places the fields and returns the client height. Two half fields
+// in a row share it.
 func (d *hostDialog) layout() int32 {
 	pad := d.s(24)
+	w := d.s(d.width)
+	gap := d.s(14)
+	halfW := (w - 2*pad - gap) / 2
 	y := d.s(78)
 	if d.tabs {
 		y += d.s(50)
 	}
+	var rowTop int32
+	left := false // a half field waits for its neighbour on this row
 	for _, fl := range d.fields {
+		if fl.half && left {
+			fl.box = rect{pad + halfW + gap, rowTop, w - pad, rowTop + d.s(36)}
+			left = false
+			continue
+		}
 		y += d.s(20) // label
-		fl.box = rect{pad, y, d.s(440) - pad, y + d.s(36)}
+		rowTop = y
+		fl.box = rect{pad, y, w - pad, y + d.s(36)}
+		left = fl.half
+		if fl.half {
+			fl.box.Right = pad + halfW
+		}
 		y = fl.box.Bottom + d.s(4) + d.s(18) + d.s(12) // hint + gap
 	}
 	return y + d.s(18) + d.s(16) + d.s(36) + d.s(24) // error line, buttons
@@ -235,7 +311,7 @@ func (d *hostDialog) switchMode(mode string) {
 	if mode == d.mode || curDialog != d {
 		return
 	}
-	name := d.value(idName)
+	name, group := d.value(idName), d.value(idGroup)
 	d.destroy()
 	nd, err := newHostDialog(d.app, nil, mode)
 	if err != nil {
@@ -244,8 +320,13 @@ func (d *hostDialog) switchMode(mode string) {
 		return
 	}
 	nd.set(idName, name)
+	nd.set(idGroup, group)
 	d.app.dialog = nd
-	pSetFocus.Call(nd.fields[1].hwnd)
+	for _, fl := range nd.fields {
+		if fl.id == idTarget || fl.id == idAddress {
+			pSetFocus.Call(fl.hwnd)
+		}
+	}
 }
 
 func (d *hostDialog) value(id int) string {
@@ -257,19 +338,84 @@ func (d *hostDialog) value(id int) string {
 	return ""
 }
 
+func (d *hostDialog) fail(focus int, err error) {
+	msg := err.Error()
+	d.errText, d.okText = strings.ToUpper(msg[:1])+msg[1:], ""
+	invalidate(d.hwnd)
+	for _, fl := range d.fields {
+		if fl.id == focus {
+			pSetFocus.Call(fl.hwnd)
+		}
+	}
+}
+
+// channels reads the notification fields.
+func (d *hostDialog) channels() (notify.Channels, int, error) {
+	c := notify.Channels{TelegramToken: d.value(idTgToken), TelegramChat: d.value(idTgChat), Webhook: d.value(idWebhook)}
+	if err := c.Check(); err != nil {
+		focus := idTgToken
+		if strings.Contains(err.Error(), "webhook") {
+			focus = idWebhook
+		} else if c.TelegramToken != "" {
+			focus = idTgChat
+		}
+		return c, focus, err
+	}
+	return c, 0, nil
+}
+
+// sendTest sends a test message in the background; the result comes back
+// as wmAppTestDone.
+func (d *hostDialog) sendTest() {
+	c, focus, err := d.channels()
+	if err == nil && c.TelegramToken == "" && c.Webhook == "" {
+		focus, err = idTgToken, errors.New("fill in Telegram or a webhook first")
+	}
+	if err != nil {
+		d.fail(focus, err)
+		return
+	}
+	d.errText, d.okText = "", "Sending…"
+	invalidate(d.hwnd)
+	hwnd := d.hwnd
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		err := c.Send(ctx, notify.Message{Title: "Argus test", Body: "Notifications from this console arrive here.", Level: "info", Time: time.Now()})
+		d.testMu.Lock()
+		d.testResult = err
+		d.testMu.Unlock()
+		postMessage(hwnd, wmAppTestDone, 0, 0)
+	}()
+}
+
+func (d *hostDialog) testDone() {
+	d.testMu.Lock()
+	err := d.testResult
+	d.testMu.Unlock()
+	if err != nil {
+		d.fail(0, err)
+		return
+	}
+	d.errText, d.okText = "", "Test sent: check that it arrived."
+	invalidate(d.hwnd)
+}
+
 func (d *hostDialog) save() {
+	if d.mode == modeNotify {
+		c, focus, err := d.channels()
+		if err != nil {
+			d.fail(focus, err)
+			return
+		}
+		d.app.settings.Notify = monitor.Notify{TelegramToken: c.TelegramToken, TelegramChat: c.TelegramChat, Webhook: c.Webhook}
+		d.app.save()
+		d.close(nil)
+		return
+	}
 	h, focus, err := d.validate()
 	if err != nil {
-		msg := err.Error()
-		d.errText = strings.ToUpper(msg[:1]) + msg[1:]
-		invalidate(d.hwnd)
-		if focus != 0 {
-			for _, fl := range d.fields {
-				if fl.id == focus {
-					pSetFocus.Call(fl.hwnd)
-				}
-			}
-		}
+		d.fail(focus, err)
 		return
 	}
 	d.close(h)
@@ -298,7 +444,7 @@ func (d *hostDialog) validate() (*monitor.Host, int, error) {
 	if name == "" {
 		name, _, _ = net.SplitHostPort(addr)
 	}
-	h := monitor.Host{ID: monitor.NewID(), Name: name, Address: addr, Token: token, Fingerprint: fp}
+	h := monitor.Host{ID: monitor.NewID(), Name: name, Group: d.value(idGroup), Address: addr, Token: token, Fingerprint: fp}
 	if d.editing != nil {
 		h.ID = d.editing.ID
 		h.Paused = d.editing.Paused
@@ -316,9 +462,21 @@ func (d *hostDialog) validateProbe() (*monitor.Host, int, error) {
 	if err != nil {
 		return nil, idTarget, err
 	}
-	expect := d.value(idExpect)
-	if expect != "" && t.Kind != probe.HTTP {
-		return nil, idExpect, errors.New("text to find works with web pages (http:// or https://) only")
+	expect, reject, status := d.value(idExpect), d.value(idReject), d.value(idStatus)
+	for _, f := range []struct {
+		id  int
+		set bool
+	}{{idExpect, expect != ""}, {idReject, reject != ""}, {idStatus, status != ""}} {
+		if f.set && t.Kind != probe.HTTP {
+			return nil, f.id, errors.New("page text and HTTP status work with web pages (http:// or https://) only")
+		}
+	}
+	if err := probe.CheckStatus(status); err != nil {
+		return nil, idStatus, err
+	}
+	warn, crit, err := parseSlow(d.value(idSlow))
+	if err != nil {
+		return nil, idSlow, err
 	}
 	name := d.value(idName)
 	if name == "" {
@@ -327,17 +485,61 @@ func (d *hostDialog) validateProbe() (*monitor.Host, int, error) {
 			name += t.URL.Path
 		}
 	}
-	h := monitor.Host{ID: monitor.NewID(), Name: name, Kind: monitor.KindProbe, Target: t.String(), Expect: expect}
+	h := monitor.Host{ID: monitor.NewID(), Name: name, Group: d.value(idGroup), Kind: monitor.KindProbe, Target: t.String(),
+		Expect: expect, Reject: reject, Status: strings.ReplaceAll(status, " ", ""), SlowWarnMs: warn, SlowCritMs: crit}
 	if d.editing != nil {
 		h.ID = d.editing.ID
 		h.Paused = d.editing.Paused
 	}
 	for _, o := range d.app.settings.Hosts {
-		if o.ID != h.ID && o.IsProbe() && o.Target == h.Target && o.Expect == h.Expect {
+		if o.ID != h.ID && o.IsProbe() && o.Target == h.Target && o.Expect == h.Expect && o.Reject == h.Reject && o.Status == h.Status {
 			return nil, idTarget, fmt.Errorf("%s is already checked as %q", h.Target, o.Name)
 		}
 	}
 	return &h, 0, nil
+}
+
+// parseSlow reads "warning/critical" milliseconds; either may be left out.
+func parseSlow(s string) (warn, crit int, err error) {
+	s = strings.ReplaceAll(s, " ", "")
+	if s == "" {
+		return 0, 0, nil
+	}
+	w, c, _ := strings.Cut(s, "/")
+	num := func(v string) (int, error) {
+		if v == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(v, "ms"))
+		if err != nil || n < 1 || n > 600000 {
+			return 0, errors.New("slow after: write milliseconds as warning/critical, e.g. 3000/8000")
+		}
+		return n, nil
+	}
+	if warn, err = num(w); err != nil {
+		return 0, 0, err
+	}
+	if crit, err = num(c); err != nil {
+		return 0, 0, err
+	}
+	if warn > 0 && crit > 0 && crit <= warn {
+		return 0, 0, errors.New("slow after: the critical time must be above the warning one")
+	}
+	return warn, crit, nil
+}
+
+func slowText(warn, crit int) string {
+	w, c := "", ""
+	if warn > 0 {
+		w = strconv.Itoa(warn)
+	}
+	if crit > 0 {
+		c = strconv.Itoa(crit)
+	}
+	if c == "" {
+		return w
+	}
+	return w + "/" + c
 }
 
 func (d *hostDialog) paint() {
@@ -354,6 +556,9 @@ func (d *hostDialog) paint() {
 	title, sub := "Add a server", "Use the values argus-agent --init printed on the server."
 	if d.mode == monitor.KindProbe {
 		title, sub = "Add a website or service", "Checked by this console: nothing to install on the server."
+	}
+	if d.mode == modeNotify {
+		title, sub = "Notifications", "Also send every notification to your phone or to another service."
 	}
 	if d.editing != nil {
 		title = "Edit " + d.editing.Name
@@ -375,10 +580,14 @@ func (d *hostDialog) paint() {
 		c.strokeRound(fl.box, d.s(7), border, float32(max(d.s(1), 1)))
 		c.text(fl.hint, rect{fl.box.Left + d.s(2), fl.box.Bottom + d.s(4), fl.box.Right, fl.box.Bottom + d.s(22)}, d.hintFont, colTextFade, dtSingleLine|dtVCenter|dtEndEllipsis)
 	}
-	if d.errText != "" {
+	if d.errText != "" || d.okText != "" {
 		last := d.fields[len(d.fields)-1].box
 		er := rect{pad, last.Bottom + d.s(30), cr.Right - pad, last.Bottom + d.s(52)}
-		c.text(d.errText, er, d.hintFont, colCrit.mix(colText, 0.25), dtSingleLine|dtVCenter|dtEndEllipsis)
+		text, col := d.errText, colCrit.mix(colText, 0.25)
+		if text == "" {
+			text, col = d.okText, colOK.mix(colText, 0.25)
+		}
+		c.text(text, er, d.hintFont, col, dtSingleLine|dtVCenter|dtEndEllipsis)
 	}
 	pBitBlt.Call(hdc, 0, 0, uintptr(cr.w()), uintptr(cr.h()), d.buf.dc, 0, 0, srcCopy)
 }
@@ -462,6 +671,8 @@ func dialogProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			d.close(nil)
 		case id == idCopyKey && code == bnClicked:
 			d.app.copyConsoleKey()
+		case id == idTest && code == bnClicked:
+			d.sendTest()
 		case id == idModeAgent && code == bnClicked:
 			d.switchMode("")
 		case id == idModeProbe && code == bnClicked:
@@ -475,6 +686,9 @@ func dialogProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 			}
 			invalidate(hwnd)
 		}
+		return 0
+	case wmAppTestDone:
+		d.testDone()
 		return 0
 	case wmClose:
 		d.close(nil)
